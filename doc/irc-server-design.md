@@ -30,7 +30,7 @@ later milestone.
 
 ### 1.3 Non-goals for v1
 
-- Server-to-server linking. Designed for (§2.4, §5.12), implemented in M6.
+- Server-to-server linking. Designed for (§2.3, §5.12), implemented in M6.
 - Services (RFC 2812 §3.1.6 SERVICE / §3.5 SQUERY). The command must be recognised and answered
   with an error rather than being silently unknown.
 - Server hostmasking (RFC 2813 §2.1).
@@ -50,7 +50,7 @@ The RFC set splits along these lines, and this document follows the same split:
 | RFC 2811 | Channel types, modes, lifetime, delay mechanisms | §3.3, §5.7, §5.8 |
 | RFC 2812 | Client protocol: grammar, commands, numerics | §4 |
 | RFC 2813 | Server protocol: link handshake, burst, flood control, liveness | §5.11, §5.12 |
-| RFC 7194 | TLS on port 6697 | §5.2 |
+| RFC 7194 | TLS on port 6697 | §5.1 |
 | RFC 1459 | The original; still the source for config-file guidance and framing tolerance | §7, §9 |
 
 Two framing points that shape everything downstream:
@@ -71,12 +71,12 @@ Rationale:
   the main loop. `asyncio` gives that as the default posture.
 - `asyncio.start_server` plus `StreamReader.readuntil(b"\r\n")` maps directly onto the protocol's
   line framing, with `limit=` giving the 512-byte cap for free.
-- TLS is a parameter to the listener (`ssl_context=`), not a separate code path, which keeps §5.2
+- TLS is a parameter to the listener (`ssl_context=`), not a separate code path, which keeps §5.1
   small.
 - Single event loop means the global state is single-threaded and needs no locks. IRC state is a
   large mutable graph and locking it would be the main source of bugs.
 
-The design below is language-agnostic apart from this section and §5.1. If TypeScript on Node is
+The design below is language-agnostic apart from this section and §5.3. If TypeScript on Node is
 preferred instead, the mapping is direct: `net.createServer`/`tls.createServer` for listeners, a
 `Transform` stream or a manual buffer for framing, `Map` for the indexes, and `socket.write`
 back-pressure (the `false` return plus `drain`) in place of the send-queue logic in §5.3.
@@ -162,8 +162,9 @@ RFC 2810 §5 defines the delivery classes the Router must implement:
 - **One-to-one** — PRIVMSG/NOTICE to a nickname. One recipient.
 - **One-to-many, channel** — fan out to channel members. Each local connection receives the line
   exactly once; with links, each peer link receives it exactly once and re-fans on the far side.
-- **One-to-many, host/server mask** — `PRIVMSG $mask` / `PRIVMSG #mask`. Operator-only. The mask
-  must contain at least one dot and must not have a wildcard after the last dot.
+- **One-to-many, host/server mask** — `PRIVMSG $mask` (server mask) / `PRIVMSG #mask` (host mask).
+  Operator-only. The mask must contain at least one dot and must not have a wildcard after the last
+  dot. Note that `#` collides with the channel prefix; §5.10 gives the disambiguation rule.
 - **One-to-many, list** — a comma-separated target list. Each target is dispatched separately and
   duplicate suppression across targets is not required.
 - **Broadcast** — state changes (nick, join, mode, quit) go to everyone who needs to know. In v1
@@ -326,8 +327,12 @@ Parser rules:
    truncation at least preserves the command.
 5. After the 14th middle parameter, the remainder of the line is the 15th parameter whether or not
    a colon is present.
-6. From a client, a prefix is ignored unless it equals that client's own nick; a mismatching prefix
-   from a client is not fatal in v1 (RFC 2813 §3.3 makes it fatal only on server links).
+6. From a client, a prefix is ignored unless it equals that client's own nick. The two RFCs differ
+   on what to do with a mismatch: RFC 1459 §2.3 says ignore the message silently; RFC 2813 §3.3
+   says the message MUST be discarded and the link SHOULD be dropped for clients (MUST for
+   servers). v1 follows RFC 1459 for client connections — discard the message, keep the connection
+   — because clients that set a stale prefix during a nick change are common and dropping them is
+   hostile. Link handling in M6 follows the MUST.
 
 Serialiser rules: the server always sends a prefix (its own name for numerics and server-generated
 messages, the acting user's `nick!user@host` for relayed user actions). A parameter is emitted as
@@ -377,7 +382,10 @@ Command responses to implement, grouped by the command that produces them:
 
 Error numerics to implement: 401, 402, 403, 404, 405, 406, 407, 409, 411, 412, 413, 414, 415, 421,
 422, 423, 424, 431, 432, 433, 436, 437, 441, 442, 443, 445, 446, 451, 461, 462, 464, 465, 467, 471,
-472, 473, 474, 475, 476, 477, 478, 481, 482, 483, 484, 485, 491, 501, 502.
+463, 472, 473, 474, 475, 476, 477, 478, 481, 482, 483, 484, 485, 491, 501, 502.
+
+(463 `ERR_NOPERMFORHOST` is what the `[access]` deny list in §6.1 returns; 465
+`ERR_YOUREBANNEDCREEP` is the per-user ban equivalent.)
 
 Two rules that are easy to violate:
 
@@ -395,10 +403,18 @@ whether operator status is required, and the flood penalty in seconds.
 Registration commands: PASS, NICK, USER, OPER, MODE (user form), QUIT, SERVICE (rejected in v1).
 Channel commands: JOIN, PART, MODE (channel form), TOPIC, NAMES, LIST, INVITE, KICK.
 Messaging: PRIVMSG, NOTICE.
-Queries: MOTD, LUSERS, VERSION, STATS, LINKS, TIME, ADMIN, INFO, WHO, WHOIS, WHOWAS.
+Queries: MOTD, LUSERS, VERSION, STATS, LINKS, TIME, ADMIN, INFO, WHO, WHOIS, WHOWAS, TRACE.
 Misc: KILL, PING, PONG, ERROR, AWAY, ISON, USERHOST, WALLOPS, REHASH, DIE, RESTART.
-Deferred, must return an error rather than 421: SERVICE, SERVLIST, SQUERY, CONNECT, SQUIT, TRACE.
+Link commands, answered but inert until M6: CONNECT and SQUIT accept the command, then return 402
+`ERR_NOSUCHSERVER` for any target other than this server, because with no links no other server
+exists. This is a truthful answer rather than a stub.
+Deferred, must return an error rather than 421: SERVICE, SERVLIST, SQUERY.
 Disabled by policy: SUMMON (445), USERS (446).
+
+TRACE is implemented in its local form only (M4): with no links there is no chain to walk, so the
+reply is the set of local connections — 204/205 per operator and user, 206 for this server, and 262
+to close the list. RFC 2812 §3.4.8 requires every server to answer TRACE, and the local answer is
+cheap.
 
 Gate order in the dispatcher, because the order is observable:
 
@@ -452,8 +468,10 @@ TLS listener notes from RFC 7194 §2:
 - The server certificate should come from a commonly trusted CA and its Common Name should match
   the server's FQDN.
 - Optionally set a user mode marking the client as TLS-connected, and optionally allow channels
-  that only TLS clients may join. Both are listed as optional; v1 sets a user mode `Z` and skips
-  the channel flag.
+  that only TLS clients may join. Both are listed as optional and RFC 7194 names no letter for
+  either. v1 sets user mode `Z`, which is the widespread convention, and skips the channel flag.
+  Because the letter is not standard, it must appear in `RPL_MYINFO`'s available-user-modes field
+  so clients can at least see that it exists.
 - Client certificates are supported at the TLS layer but nothing is done with them in v1. RFC 7194
   §2.2.2 describes CertFP-style identification against a nick database, which belongs with services.
 
@@ -497,8 +515,11 @@ Details:
 - The `<mode>` parameter of USER is a bitmask: bit 2 sets user mode `w`, bit 3 sets user mode `i`.
   The `<unused>` parameter is ignored. `<realname>` is the trailing parameter and may contain
   spaces.
-- Hostname and servername sent by the client in USER are ignored for security reasons; the server
-  uses what it resolved itself.
+- RFC 1459's USER carried `<username> <hostname> <servername> <realname>`, and servers ignored the
+  hostname and servername from directly connected clients for security reasons. RFC 2812 formalised
+  that by replacing those two fields with `<mode>` and `<unused>`. The server always uses the
+  hostname it resolved itself. Parsers should accept either shape, since old clients still send the
+  1459 form and the parameter count is the same.
 - A failed password gives 464 and closes the connection.
 - If a CAP-style negotiation is ever added, it hooks in here: CAP LS before NICK/USER, registration
   blocked until CAP END. Noted so the state machine does not have to be rebuilt later.
@@ -623,11 +644,21 @@ lines, one 366 at the end.
 
 Target resolution, in order:
 
-1. Starts with a channel prefix → channel. Check `n` (must be a member), `m` (must be op or
-   voiced), and bans (a banned member may not speak unless op or voiced). Failure → 404. Fan out to
-   all members except the sender.
-2. Contains `$` or `#` as a mask target → operator-only broadcast. The mask needs at least one dot
-   and no wildcard after the last one, otherwise 413/414. Non-operators get 481.
+1. **Mask target** — begins with `$` (server mask) or `#` (host mask) **and** contains a wildcard.
+   Operator-only broadcast; non-operators get 481. The mask needs at least one dot (else 413) and
+   no wildcard after the last dot (else 414).
+
+   This branch must be tested *before* the channel branch, and the ordering is not optional.
+   `#` is both a channel prefix and the host-mask prefix, and RFC 2812's `chanstring` permits `*`
+   and `?` inside a channel name — the grammar alone cannot disambiguate `#*.edu`. The wildcard
+   test is the working rule: a `#` target containing `*` or `?` is treated as a host mask, anything
+   else as a channel. A side effect is that a channel whose name literally contains a wildcard is
+   unreachable by PRIVMSG. That is the same trade-off every existing implementation makes, and RFC
+   2812 §7.2 already flags the wildcard escaping rules as a known weak point.
+
+2. **Channel** — begins with `#`, `&`, `+` or `!` and did not match above. Check `n` (must be a
+   member), `m` (must be op or voiced), and bans (a banned member may not speak unless op or
+   voiced). Failure → 404. Fan out to all members except the sender.
 3. Contains `@` → `user@servername` or `user%host@servername`. Resolve against the local server in
    v1; ambiguity gives 407.
 4. Otherwise a nickname → 401 if unknown. If the target is away, send 301 back to the sender —
@@ -658,7 +689,10 @@ network-wide traffic (WHO with a broad mask, LIST, NAMES with no argument) carry
 seconds in the command table. Messages left unprocessed stay in the buffer for the next pass; the
 buffer itself is capped, and overflow closes the connection.
 
-Operators and (later) services are exempt.
+RFC 2813 §5.8 exempts only services, and adds that services MAY be subject to it too. Exempting
+operators as well is our decision, not the RFC's; it is conventional and it keeps an operator able
+to act during an attack, but it also means a compromised operator account bypasses the main abuse
+control. Make the exemption a config flag, defaulting to on.
 
 ### 5.12 Server links — what v1 must not preclude
 
@@ -689,8 +723,9 @@ Both must be non-blocking (RFC 2813 §5.9).
   Run it concurrently with registration, not before it.
 - **Ident** (RFC 1413): optional, off by default. When on, connect to port 113 with a short timeout
   and use the returned username. When it fails, prefix the client-supplied username with `~` to
-  mark it unverified. RFC 1459 §4.1.3 recommends ident precisely because the USER command is
-  trivially forged; it is still not authentication.
+  mark it unverified — a universal convention, though none of these RFCs define it. RFC 1459 §4.1.3
+  recommends ident precisely because the USER command is trivially forged; it is still not
+  authentication.
 
 ---
 
@@ -709,7 +744,8 @@ Proposed file (TOML, reloadable with REHASH):
 
 ```toml
 [server]
-name        = "irc.example.org"      # <= 63 chars, must contain a dot
+name        = "irc.example.org"      # <= 63 chars; the grammar allows a dotless name,
+                                     # but clients assume a dot — require one anyway
 description = "Example IRC server"
 motd_file   = "/etc/ircd/motd"
 network     = "ExampleNet"
@@ -833,7 +869,9 @@ lines. One scenario file per command group. Cases worth naming explicitly:
 
 - Registration in all orders: PASS/NICK/USER, NICK/USER, USER/NICK, PASS after registration.
 - Nick collision, nick change relaying, nick change while in three channels.
-- JOIN against each of the seven failure conditions in §5.9, in the right order.
+- JOIN against each of the seven failure conditions in §5.9, in the order given there. No RFC
+  fixes that order, so the tests are pinning our choice, not a requirement — worth a comment in the
+  test file so nobody "fixes" it later.
 - Mode changes racing a KICK, to exercise the nick-history trace.
 - PRIVMSG to `+m` as a non-voiced member, as a voiced member, as an operator, as a banned operator.
 - NOTICE to a nonexistent nick produces **nothing**.
@@ -998,3 +1036,74 @@ servers. Not global.
 **Trailing parameter** — the final parameter, introduced with a colon, allowed to contain spaces.
 
 **Voice** — mode `v`, shown as `+`; lets a member speak on a moderated (`+m`) channel.
+
+---
+
+## 13. Review Log
+
+Corrections made after a second pass against the RFC texts. Kept in the document so reviewers can
+see what was checked and what changed.
+
+**Errors found and fixed**
+
+1. **PRIVMSG target resolution had the wrong branch order** (§5.10). The channel branch was tested
+   first, which would have swallowed every `#`-prefixed host mask, since `#*.edu` matches both
+   forms. RFC 2812's `chanstring` allows `*` and `?` inside channel names, so the grammar alone
+   cannot separate them. Mask now tested first, keyed on the presence of a wildcard.
+2. **Misstated RFC 2813 §3.3** (§4.1 rule 6). The document claimed a bad prefix from a client is
+   "not fatal" per the RFC. It actually says the message MUST be discarded and the link SHOULD be
+   dropped for clients, MUST for servers. RFC 1459 §2.3 says ignore silently. Both are now stated,
+   with our choice and its reason.
+3. **TRACE was contradictory.** §4.2 listed its numerics as in scope, §4.3 listed the command as
+   deferred, and the milestone table omitted it. Resolved in favour of implementing the local-only
+   form in M4, which RFC 2812 §3.4.8 requires and which costs almost nothing on a single server.
+   CONNECT and SQUIT now have a defined answer (402) instead of being unspecified stubs.
+4. **Flood-control exemptions overstated the RFC** (§5.11). RFC 2813 §5.8 exempts services only.
+   Exempting operators is our decision and is now labelled as one, with the risk noted and a config
+   flag proposed.
+5. **USER parameters conflated the two RFCs** (§5.5). RFC 1459's `<hostname> <servername>` were
+   replaced in RFC 2812 by `<mode> <unused>`; the text described the 2812 form and then explained
+   why the 1459 fields are ignored, without saying they were different revisions.
+6. **`ERR_NOPERMFORHOST` (463) was missing** from the error list (§4.2) even though §6.1 defines a
+   host deny list that has to return it.
+7. **Three cross-references pointed at the wrong sections** (§1.3, §1.4 table, §1.5): TLS is §5.1,
+   not §5.2; the language-specific material is §5.3; the Router is described in §2.3.
+
+**Claims that were unstated conventions, now labelled as such**
+
+- User mode `Z` for TLS-connected clients (§5.1). RFC 7194 makes the mode optional and names no
+  letter.
+- The `~` prefix on unverified usernames (§5.13). Universal in practice, in none of these RFCs.
+- The JOIN check ordering (§5.9, §8.3). No RFC fixes it; the tests pin our choice.
+- A dot in the server name (§6.1). The `hostname` grammar permits a single label.
+
+**Verified correct, no change needed**
+
+All size limits against their sources: 512-byte messages and 15 parameters (RFC 2812 §2.3),
+9-character nicknames (§1.2.1), 50-character channel names (RFC 2811 §2.1), 63-character server
+names, 23-character keys, 10 channels per user (RFC 1459 §8.13), 3 argument-taking mode changes per
+MODE (RFC 2812 §3.2.3).
+
+Case folding including the `^` ↔ `~` pair that RFC 2812 adds to RFC 1459's `{}|` ↔ `[]\`, and the
+resulting `CASEMAPPING=rfc1459` label.
+
+The full channel mode set and its restrictions: `O` server-set only on `!` channels, `a` available
+on `&` (ops) and `!` (creator, set-only) and nowhere else, `q` server-use-only, `r` creator-only on
+`!`, `p` and `s` never both set, key and limit visible only to members.
+
+The anonymous-channel rules: origin rewritten to `anonymous!anonymous@anonymous.`, the nickname
+`anonymous` forbidden, QUIT replaced by PART, and WHO/WHOIS/NAMES concealment.
+
+Safe-channel creation: `!` in place of the identifier on JOIN, a 5-character identifier over
+`ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890`, and the ban on two safe channels sharing a short name.
+
+The `RPL_NAMREPLY` visibility prefixes (`=` public, `*` private, `@` secret) and member prefixes
+(`@` op, `+` voice).
+
+Every numeric number-to-name pairing used in §4.2, including 005 being `RPL_BOUNCE` rather than
+`RPL_ISUPPORT`, and 466 having no defined text.
+
+The registration burst requirement (RFC 2813 §5.2.1), the NOTICE no-automatic-reply rule, the
+numeric-never-from-a-client rule, `ERR_UNKNOWNCOMMAND` being for registered clients only, the
+flood-control algorithm's constants, the nick-history obligation for KILL/MODE/KICK, the burst
+ordering for links, the NJOIN prefix characters, and every RFC 7194 detail about port 6697.
