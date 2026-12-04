@@ -1,4 +1,5 @@
 /target
+/dist/
 /docs/state/
 /dev-certs/
 /.tmp-cert-test/

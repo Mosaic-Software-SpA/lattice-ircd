@@ -15,8 +15,8 @@ install="$pkgname.install"
 # are not resolvable by rust-lld, so keep LTO off for this package.
 options=('!lto')
 # The release tarball is generated with:
-#   git archive --format=tar.gz --prefix=lattice-ircd-$pkgver/ \
-#       -o lattice-ircd-$pkgver.tar.gz <tag-or-commit>
+#   scripts/make-release-tarball.sh $pkgver packaging/aur/lattice-ircd
+# It is deterministic and excludes packaging/aur via .gitattributes.
 # Before uploading to the AUR, publish it and replace this entry with the
 # public URL, then update sha256sums. The service and sysusers files are AUR
 # auxiliary sources and stay local.
