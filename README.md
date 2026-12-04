@@ -181,9 +181,9 @@ for the exact normalization and limitations.
 Multi-architecture images (`linux/amd64`, `linux/arm64`) are built on native
 GitHub runners and published to GHCR on release tags as
 `ghcr.io/mosaic-software-spa/lattice-ircd:<version>` and `:latest`. The runtime
-is `scratch`: it contains only statically linked musl binaries (server, cert
-tool, and OpenSSL 4.1.1 for ML-DSA credentials), the example configuration, and
-the licenses. There is no shell, package manager, libc, dynamic loader, or
+is `scratch` and server-only: it contains the statically linked musl server
+binary, the example configuration, documentation, and the licenses. There is no
+shell, package manager, libc, dynamic loader, credential tool, OpenSSL, or
 writable `/tmp`, and the image runs as UID/GID 999. The CA private key is never
 included. Configuration and certificates are mounted read-only:
 
@@ -195,13 +195,14 @@ docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
   ghcr.io/mosaic-software-spa/lattice-ircd:0.1.1
 ```
 
-The container starts only when `ircd.toml` exists and validates; generate all
-credentials on the CA host with `lattice-ircd-cert`, then mount only the server
-certificate, server key, and `ca.pem`. The example configuration is available
-inside the image at `/etc/lattice-ircd/ircd.toml.example`. To issue credentials
-with the bundled tool, override the entrypoint and mount a writable CA
-directory, for example
-`--entrypoint /usr/local/bin/lattice-ircd-cert ... init-ca --dir /ca --name ...`.
+The container starts only when `ircd.toml` exists and validates. Generate all
+credentials on the CA host with `lattice-ircd-cert` (from the AUR package or a
+source build), then mount only the server certificate, server key, and `ca.pem`.
+The example configuration is available inside the image at
+`/etc/lattice-ircd/ircd.toml.example`. A separate scratch tools image, built
+with `docker build --target tools -t lattice-ircd-tools .`, contains only the
+credential tool and a static OpenSSL 4.1.1; run it with a writable CA directory
+mounted at `/ca` and `--entrypoint /usr/local/bin/lattice-ircd-cert`.
 
 ## Repository layout
 

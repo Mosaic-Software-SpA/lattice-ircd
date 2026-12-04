@@ -94,12 +94,21 @@ jobs:
             --build-arg SOURCE_DATE_EPOCH="$epoch" \
             --tag lattice-ircd:ci --load .
           docker run --rm --entrypoint /usr/local/bin/lattice-ircd lattice-ircd:ci --version
-          docker run --rm --entrypoint /usr/local/bin/lattice-ircd-cert lattice-ircd:ci --version
-          docker run --rm --entrypoint /usr/local/bin/openssl lattice-ircd:ci version
-          docker run --rm --entrypoint /usr/local/bin/openssl lattice-ircd:ci \
-            list -signature-algorithms | grep -q ML-DSA-65
           if docker run --rm --entrypoint /bin/sh lattice-ircd:ci -c true 2>/dev/null; then
-            echo "image unexpectedly contains /bin/sh" >&2
+            echo "server image unexpectedly contains /bin/sh" >&2
+            exit 1
+          fi
+          docker buildx build --platform "linux/${{ matrix.arch }}" \
+            --build-arg VERSION="$VERSION" \
+            --build-arg REVISION="$GITHUB_SHA" \
+            --build-arg SOURCE_DATE_EPOCH="$epoch" \
+            --target tools --tag lattice-ircd-tools:ci --load .
+          docker run --rm --entrypoint /usr/local/bin/lattice-ircd-cert lattice-ircd-tools:ci --version
+          docker run --rm --entrypoint /usr/local/bin/openssl lattice-ircd-tools:ci version
+          docker run --rm --entrypoint /usr/local/bin/openssl lattice-ircd-tools:ci \
+            list -signature-algorithms | grep -q ML-DSA-65
+          if docker run --rm --entrypoint /bin/sh lattice-ircd-tools:ci -c true 2>/dev/null; then
+            echo "tools image unexpectedly contains /bin/sh" >&2
             exit 1
           fi
 

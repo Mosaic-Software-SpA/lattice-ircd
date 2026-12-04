@@ -1,9 +1,12 @@
 # Lattice IRC server container image.
 #
-# Every stage is pinned by digest. The runtime image is scratch: it contains
-# only static musl binaries (server, cert tool, OpenSSL CLI), the example
-# configuration, and the licenses. There is no shell, no package manager, no
-# dynamic loader, and no libc in the final image.
+# Every stage is pinned by digest. The default target is a scratch server
+# image containing only the statically linked server binary, the example
+# configuration, and the licenses. There is no shell, package manager, libc,
+# dynamic loader, credential tool, or OpenSSL in the server image.
+#
+# `--target tools` builds a separate scratch image with the static credential
+# tool and OpenSSL CLI for offline CA operations.
 
 FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f AS openssl
 
@@ -21,6 +24,7 @@ RUN wget -q "https://github.com/openssl/openssl/releases/download/openssl-${OPEN
  && make install_sw \
  && strip /opt/openssl/bin/openssl \
  && install -Dm644 apps/openssl.cnf /opt/openssl/ssl/openssl.cnf \
+ && install -Dm644 LICENSE.txt /opt/openssl/LICENSE.txt \
  && file /opt/openssl/bin/openssl | grep -q 'statically linked'
 
 FROM rust:1.100.0-alpine3.22@sha256:f8ddfd4b265d9a9e7fd7c36821af4a55771aee2ac3894294687a66c709319be9 AS builder
@@ -39,7 +43,34 @@ ENV CARGO_INCREMENTAL=0 \
 RUN cargo build --release --locked --all-features \
  && strip target/release/ircd target/release/ircd-cert
 
-FROM scratch
+FROM scratch AS tools
+
+ARG VERSION=0.0.0
+ARG REVISION=unknown
+
+LABEL org.opencontainers.image.title="Lattice credential tool" \
+      org.opencontainers.image.description="Offline ML-DSA credential issuance for Lattice" \
+      org.opencontainers.image.source="https://github.com/Mosaic-Software-SpA/lattice-ircd" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}"
+
+ENV PATH=/usr/local/bin \
+    OPENSSL_CONF=/etc/ssl/openssl.cnf \
+    HOME=/var/lib/lattice-ircd
+
+COPY --from=openssl /opt/openssl/bin/openssl /usr/local/bin/openssl
+COPY --from=openssl /opt/openssl/ssl/openssl.cnf /etc/ssl/openssl.cnf
+COPY --from=openssl /opt/openssl/LICENSE.txt /usr/share/licenses/openssl/LICENSE
+COPY --from=builder /src/target/release/ircd-cert /usr/local/bin/lattice-ircd-cert
+COPY LICENSE-MIT LICENSE-APACHE /usr/share/licenses/lattice-ircd/
+
+WORKDIR /var/lib/lattice-ircd
+USER 999:999
+
+ENTRYPOINT ["/usr/local/bin/lattice-ircd-cert"]
+
+FROM scratch AS server
 
 ARG VERSION=0.0.0
 ARG REVISION=unknown
@@ -52,13 +83,9 @@ LABEL org.opencontainers.image.title="Lattice IRC server" \
       org.opencontainers.image.revision="${REVISION}"
 
 ENV PATH=/usr/local/bin \
-    OPENSSL_CONF=/etc/ssl/openssl.cnf \
     HOME=/var/lib/lattice-ircd
 
-COPY --from=openssl /opt/openssl/bin/openssl /usr/local/bin/openssl
-COPY --from=openssl /opt/openssl/ssl/openssl.cnf /etc/ssl/openssl.cnf
 COPY --from=builder /src/target/release/ircd /usr/local/bin/lattice-ircd
-COPY --from=builder /src/target/release/ircd-cert /usr/local/bin/lattice-ircd-cert
 
 COPY ircd.example.toml /etc/lattice-ircd/ircd.toml.example
 COPY motd.example.txt /etc/lattice-ircd/motd.example.txt
