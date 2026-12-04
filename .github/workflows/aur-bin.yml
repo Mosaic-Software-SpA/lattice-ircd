@@ -83,7 +83,7 @@ jobs:
           gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
             gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
               --title "Lattice $VERSION" \
-              --notes "Prebuilt x86_64 payload for the lattice-ircd-bin AUR package."
+              --notes "Prebuilt x86_64 and aarch64 payloads for the lattice-ircd-bin AUR package." || true
           gh release upload "$RELEASE_TAG" "/tmp/$PAYLOAD.tar.gz" \
             --repo "$GITHUB_REPOSITORY" --clobber
 
@@ -129,4 +129,82 @@ jobs:
             /tmp/aur-bin/*.pkg.tar.zst
             /tmp/aur-bin/PKGBUILD
             /tmp/aur-bin/.SRCINFO
+          if-no-files-found: error
+
+  build-aarch64:
+    name: build aarch64 payload
+    runs-on: ubuntu-24.04-arm
+    container: menci/archlinuxarm:latest
+    timeout-minutes: 90
+    steps:
+      - name: Install Arch build tools
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel git rust cmake clang perl openssl curl zstd github-cli
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Mark the workspace safe for git
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Validate tag and workspace version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          test -n "$version"
+          if test "$GITHUB_REF_TYPE" = "tag"; then
+            test "$GITHUB_REF_NAME" = "v$version"
+            release_tag="$GITHUB_REF_NAME"
+          else
+            release_tag="v$version"
+            git rev-parse --verify "refs/tags/$release_tag" >/dev/null
+          fi
+          {
+            echo "VERSION=$version"
+            echo "PAYLOAD=lattice-ircd-$version-aarch64"
+            echo "RELEASE_TAG=$release_tag"
+          } >> "$GITHUB_ENV"
+
+      - name: Test and build release binaries
+        env:
+          IRCD_REQUIRE_PQ_TESTS: "1"
+          RUST_TEST_THREADS: "1"
+        run: |
+          cargo test --release --locked --all-features
+          cargo build --release --locked --all-features
+
+      - name: Assemble the prebuilt payload
+        run: |
+          umask 022
+          root="/tmp/$PAYLOAD"
+          install -Dm755 target/release/ircd "$root/usr/bin/lattice-ircd"
+          install -Dm755 target/release/ircd-cert "$root/usr/bin/lattice-ircd-cert"
+          install -Dm644 ircd.example.toml "$root/etc/lattice-ircd/ircd.toml.example"
+          install -Dm644 motd.example.txt "$root/etc/lattice-ircd/motd.example.txt"
+          install -Dm644 README.md "$root/usr/share/doc/lattice-ircd/README.md"
+          install -Dm644 SECURITY.md "$root/usr/share/doc/lattice-ircd/SECURITY.md"
+          install -Dm644 CHANGELOG.md "$root/usr/share/doc/lattice-ircd/CHANGELOG.md"
+          install -Dm644 LICENSE-MIT "$root/usr/share/licenses/lattice-ircd-bin/LICENSE-MIT"
+          install -Dm644 LICENSE-APACHE "$root/usr/share/licenses/lattice-ircd-bin/LICENSE-APACHE"
+          ( cd "$root" && sha256sum usr/bin/lattice-ircd usr/bin/lattice-ircd-cert > SHA256SUMS )
+          tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
+            -czf "/tmp/$PAYLOAD.tar.gz" -C /tmp "$PAYLOAD"
+
+      - name: Attach the payload to the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "Lattice $VERSION" \
+              --notes "Prebuilt x86_64 and aarch64 payloads for the lattice-ircd-bin AUR package." || true
+          gh release upload "$RELEASE_TAG" "/tmp/$PAYLOAD.tar.gz" \
+            --repo "$GITHUB_REPOSITORY" --clobber
+
+      - name: Upload the aarch64 payload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lattice-ircd-aarch64
+          path: /tmp/${{ env.PAYLOAD }}.tar.gz
           if-no-files-found: error
