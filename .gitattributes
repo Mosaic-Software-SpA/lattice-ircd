@@ -1,0 +1,4 @@
+# Distribution recipes are packaging metadata, not part of the release source
+# archive. Excluding them keeps a source tarball checksum independent of the
+# PKGBUILD that verifies it.
+/packaging/aur export-ignore

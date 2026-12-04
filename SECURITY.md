@@ -50,6 +50,15 @@ Out of scope:
 - An operator deliberately weakening the configuration. Review configuration
   changes like code.
 
+## Dependency advisories
+
+Every change runs `cargo deny check` in CI, which includes the RustSec advisory
+database. The most recent full review is
+[`docs/security/dependency-audit-2026-12-04.md`](docs/security/dependency-audit-2026-12-04.md):
+the resolved graph had no known advisories, no yanked or unmaintained crates,
+and every direct dependency was at its latest stable release. Treat that report
+as a point-in-time review and repeat it whenever the lockfile changes.
+
 ## Security design notes
 
 - **No downgrade path.** The crypto provider is constructed with exactly one

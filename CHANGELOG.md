@@ -14,6 +14,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- A `lattice-ircd-bin` AUR package and `aur-bin` GitHub workflow that builds and
+  tests release binaries on a tag, publishes the prebuilt payload, and runs
+  `makepkg` for the binary package.
+- A dated dependency security audit under `docs/security/`; the resolved graph
+  had no known advisories and all direct dependencies are at their latest stable
+  versions.
 - Hardened systemd and SysV init service definitions under `packaging/`, with
   installation and deployment guidance.
 - AUR packaging for the Lattice name under `packaging/aur/lattice-ircd/`,
@@ -25,6 +31,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Refreshed the lockfile to the latest semver-compatible transitive crates
+  (`cc` 1.13.0, `find-msvc-tools` 0.1.17).
 - Replies queued immediately before a fail-closed disconnect (for example
   `464` after a wrong server password) are now flushed before the socket closes.
 

@@ -2,8 +2,15 @@
 
 These are source-install units for the upstream `ircd` target. Distribution
 packages use the project name **Lattice** and the binary names `lattice-ircd`
-and `lattice-ircd-cert`; the AUR package is under `packaging/aur/lattice-ircd/`
-(see its README for the AUR build and submission steps).
+and `lattice-ircd-cert`.
+
+AUR variants:
+
+- `packaging/aur/lattice-ircd/` builds from source;
+- `packaging/aur/lattice-ircd-bin/` installs a prebuilt x86_64 payload produced
+  by `.github/workflows/aur-bin.yml`.
+
+Each directory has its own README with build and submission steps.
 
 Both units run `ircd` as an unprivileged `ircd` user and assume this layout:
 

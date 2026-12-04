@@ -1,0 +1,100 @@
+name: aur-bin
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: aur-bin-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build lattice-ircd-bin
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 90
+    steps:
+      - name: Install Arch build and packaging tools
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel git rust cmake clang perl openssl curl zstd \
+            pacman-contrib github-cli namcap
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Validate tag and workspace version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          test -n "$version"
+          test "$GITHUB_REF_TYPE" = "tag"
+          test "$GITHUB_REF_NAME" = "v$version"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "PAYLOAD=lattice-ircd-$version-x86_64" >> "$GITHUB_ENV"
+
+      - name: Test and build release binaries
+        env:
+          IRCD_REQUIRE_PQ_TESTS: "1"
+          RUST_TEST_THREADS: "1"
+        run: |
+          cargo test --release --locked --all-features
+          cargo build --release --locked --all-features
+
+      - name: Assemble the prebuilt payload
+        run: |
+          root="/tmp/$PAYLOAD"
+          install -Dm755 target/release/ircd "$root/usr/bin/lattice-ircd"
+          install -Dm755 target/release/ircd-cert "$root/usr/bin/lattice-ircd-cert"
+          install -Dm644 ircd.example.toml "$root/etc/lattice-ircd/ircd.toml.example"
+          install -Dm644 motd.example.txt "$root/etc/lattice-ircd/motd.example.txt"
+          install -Dm644 README.md "$root/usr/share/doc/lattice-ircd/README.md"
+          install -Dm644 SECURITY.md "$root/usr/share/doc/lattice-ircd/SECURITY.md"
+          install -Dm644 CHANGELOG.md "$root/usr/share/doc/lattice-ircd/CHANGELOG.md"
+          install -Dm644 LICENSE-MIT "$root/usr/share/licenses/lattice-ircd-bin/LICENSE-MIT"
+          install -Dm644 LICENSE-APACHE "$root/usr/share/licenses/lattice-ircd-bin/LICENSE-APACHE"
+          tar -czf "/tmp/$PAYLOAD.tar.gz" -C /tmp "$PAYLOAD"
+
+      - name: Attach the payload to the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
+            gh release create "$GITHUB_REF_NAME" \
+              --title "Lattice $VERSION" \
+              --notes "Prebuilt x86_64 payload for the lattice-ircd-bin AUR package."
+          gh release upload "$GITHUB_REF_NAME" "/tmp/$PAYLOAD.tar.gz" --clobber
+
+      - name: Build the lattice-ircd-bin package
+        run: |
+          install -d /tmp/aur-bin
+          cp packaging/aur/lattice-ircd-bin/PKGBUILD \
+             packaging/aur/lattice-ircd-bin/lattice-ircd.service \
+             packaging/aur/lattice-ircd-bin/lattice-ircd.sysusers \
+             packaging/aur/lattice-ircd-bin/lattice-ircd-bin.install \
+             /tmp/aur-bin/
+          cd /tmp/aur-bin
+          sed -i "s|^pkgver=.*|pkgver=$VERSION|" PKGBUILD
+          sed -i "s|^_github_repo=.*|_github_repo=$GITHUB_REPOSITORY|" PKGBUILD
+          updpkgsums
+          makepkg --printsrcinfo > .SRCINFO
+          useradd -m builder
+          chown -R builder:builder /tmp/aur-bin
+          runuser -u builder -- env HOME=/home/builder makepkg -f --nodeps
+          bsdtar -tf ./*.pkg.tar.zst
+          namcap ./*.pkg.tar.zst || true
+
+      - name: Upload the package and AUR metadata
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: lattice-ircd-bin
+          path: |
+            /tmp/aur-bin/*.pkg.tar.zst
+            /tmp/aur-bin/PKGBUILD
+            /tmp/aur-bin/.SRCINFO
+          if-no-files-found: error

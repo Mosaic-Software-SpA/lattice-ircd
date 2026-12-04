@@ -4,6 +4,9 @@ Lattice is the distribution name for this post-quantum IRC server. The Cargo
 targets remain `ircd` and `ircd-cert`; the package installs them as
 `lattice-ircd` and `lattice-ircd-cert`.
 
+A prebuilt x86_64 alternative is available as `lattice-ircd-bin`; the two
+packages conflict because they own the same paths.
+
 ## Installed layout
 
 | Path | Contents |
