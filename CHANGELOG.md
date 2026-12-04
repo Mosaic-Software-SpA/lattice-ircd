@@ -16,6 +16,9 @@ All notable changes to this project are documented here. The format follows
 
 - Hardened systemd and SysV init service definitions under `packaging/`, with
   installation and deployment guidance.
+- AUR packaging for the Lattice name under `packaging/aur/lattice-ircd/`,
+  including a hardened unit, sysusers account, install message, and build notes.
+  Validated with `makepkg` and `namcap`.
 - A live end-to-end call/response suite that boots the real TLS listener and
   covers registration, messaging, channels, modes, queries, operator commands,
   rehash, and shutdown with real post-quantum mutual-TLS clients.
