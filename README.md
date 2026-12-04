@@ -209,6 +209,15 @@ organization owner sets the package visibility to public once in the package
 settings; GitHub's REST Packages API has no visibility endpoint:
 <https://github.com/orgs/Mosaic-Software-SpA/packages/container/lattice-ircd/settings>.
 
+## Connecting clients
+
+Lattice requires TLS 1.3 with `X25519MLKEM768` and an ML-DSA-65 client
+certificate; there is no classical-crypto fallback. See
+[`docs/client-access.md`](docs/client-access.md) for direct client
+configuration, a loopback TLS bridge for clients that cannot negotiate
+post-quantum TLS yet (with a Halloy example), and the security constraints of
+that bridge.
+
 ## Repository layout
 
 ```text
