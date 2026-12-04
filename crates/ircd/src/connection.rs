@@ -59,7 +59,8 @@ pub async fn serve<S>(
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (mut reader, writer) = tokio::io::split(stream);
-    let writer_task: JoinHandle<()> = tokio::spawn(write_loop(writer, outbound, shutdown.clone()));
+    let mut writer_task: JoinHandle<()> =
+        tokio::spawn(write_loop(writer, outbound, shutdown.clone()));
 
     let mut framer = LineFramer::new();
     let mut buffer = [0_u8; 2048];
@@ -90,6 +91,9 @@ pub async fn serve<S>(
     }
 
     let _ = events.send(Event::Disconnected { conn });
+    // Give the writer a bounded window to flush a queued ERROR or numeric that
+    // explains why the connection is closing, then abort a stalled peer.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), &mut writer_task).await;
     writer_task.abort();
 }
 
@@ -102,7 +106,18 @@ async fn write_loop<W>(
 {
     loop {
         tokio::select! {
-            _ = shutdown.changed() => break,
+            _ = shutdown.changed() => {
+                // Flush replies that were queued in the same turn as the close
+                // decision (for example ERR_PASSWDMISMATCH before a refusal).
+                while let Ok(line) = outbound.try_recv() {
+                    if writer.write_all(&line).await.is_err()
+                        || writer.write_all(b"\r\n").await.is_err()
+                    {
+                        break;
+                    }
+                }
+                break;
+            }
             line = outbound.recv() => {
                 let Some(line) = line else {
                     break;

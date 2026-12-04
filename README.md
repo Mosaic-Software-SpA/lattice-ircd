@@ -145,6 +145,11 @@ PQ handshakes, rejection tests for missing/classical/revoked credentials, protoc
 integration tests against an in-process server, and property tests over arbitrary
 bytes for every parser.
 
+A separate live call/response suite (`crates/ircd/tests/commands_e2e.rs`) boots
+the real runtime on a TLS listener and drives it with real mutual-TLS clients,
+asserting the exact numeric contract for registration, messaging, channels,
+modes, queries, oper commands, rehash, and shutdown.
+
 ```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings

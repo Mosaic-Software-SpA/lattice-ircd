@@ -17,6 +17,9 @@
   fails before the change and passes after it.
 - Test names are sentences: `a_connection_without_a_client_certificate_is_rejected`,
   not `test_tls`.
+- Wire-level behaviour belongs in `crates/ircd/tests/commands_e2e.rs`, which
+  boots the real server on a TLS listener and asserts the numeric contract with
+  real clients. Use the `support` harness rather than ad-hoc sockets.
 - Run the full gauntlet before asking for review, in this order, and paste the
   commands and their results into the pull request description:
 

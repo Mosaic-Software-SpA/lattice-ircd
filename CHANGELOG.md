@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- A live end-to-end call/response suite that boots the real TLS listener and
+  covers registration, messaging, channels, modes, queries, operator commands,
+  rehash, and shutdown with real post-quantum mutual-TLS clients.
+
+### Fixed
+
+- Replies queued immediately before a fail-closed disconnect (for example
+  `464` after a wrong server password) are now flushed before the socket closes.
+
 ## [0.1.0] - 2026-12-03
 
 ### Added
