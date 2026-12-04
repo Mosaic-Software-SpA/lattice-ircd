@@ -1,5 +1,9 @@
 # Service installation
 
+These are source-install units for the upstream `ircd` target. Distribution
+packages use the project name **Lattice** and the binary names `lattice-ircd`
+and `lattice-ircd-cert`; the AUR package is under `packaging/aur/lattice-ircd/`.
+
 Both units run `ircd` as an unprivileged `ircd` user and assume this layout:
 
 | Path | Purpose |

@@ -1,7 +1,10 @@
-# ircd — a post-quantum IRC server
+# Lattice — a post-quantum IRC server
 
-`ircd` is a security-first IRC server whose default and only network transport is
-**TLS 1.3 with post-quantum key exchange and post-quantum mutual authentication**.
+Lattice is a security-first IRC server whose default and only network transport
+is **TLS 1.3 with post-quantum key exchange and post-quantum mutual
+authentication**. The source workspace and Cargo targets are named `ircd`;
+distribution packages install the binaries as `lattice-ircd` and
+`lattice-ircd-cert`.
 A client that cannot complete that handshake — no certificate, a classical-only
 key exchange, a certificate from another CA, or a revoked certificate — never
 reaches the IRC protocol.

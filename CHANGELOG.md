@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The project is named **Lattice**. Distribution packages install
+  `lattice-ircd` and `lattice-ircd-cert`; the Cargo workspace and source
+  targets remain `ircd`/`ircd-cert`.
+
 ### Added
 
 - Hardened systemd and SysV init service definitions under `packaging/`, with
