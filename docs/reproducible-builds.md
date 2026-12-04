@@ -33,8 +33,10 @@ on manual dispatch. It does not replace the normal gauntlet.
 ## Release payloads
 
 The `aur-bin` workflow writes `SHA256SUMS` for both binaries into the prebuilt
-payload before attaching it to the GitHub Release. To verify a downloaded
-payload against a local rebuild:
+payload before attaching it to the GitHub Release. The payload archive is
+written with sorted entries and fixed ownership and mtimes, so identical
+binaries produce an identical asset checksum on every run. To verify a
+downloaded payload against a local rebuild:
 
 ```bash
 scripts/reproducible-build.sh
