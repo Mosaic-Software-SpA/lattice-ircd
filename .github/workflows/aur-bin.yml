@@ -59,6 +59,7 @@ jobs:
 
       - name: Assemble the prebuilt payload
         run: |
+          umask 022
           root="/tmp/$PAYLOAD"
           install -Dm755 target/release/ircd "$root/usr/bin/lattice-ircd"
           install -Dm755 target/release/ircd-cert "$root/usr/bin/lattice-ircd-cert"
@@ -70,7 +71,10 @@ jobs:
           install -Dm644 LICENSE-MIT "$root/usr/share/licenses/lattice-ircd-bin/LICENSE-MIT"
           install -Dm644 LICENSE-APACHE "$root/usr/share/licenses/lattice-ircd-bin/LICENSE-APACHE"
           ( cd "$root" && sha256sum usr/bin/lattice-ircd usr/bin/lattice-ircd-cert > SHA256SUMS )
-          tar -czf "/tmp/$PAYLOAD.tar.gz" -C /tmp "$PAYLOAD"
+          # Fixed ordering, ownership, and mtime make the asset checksum depend
+          # only on the (reproducible) binaries, not on when the job ran.
+          tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
+            -czf "/tmp/$PAYLOAD.tar.gz" -C /tmp "$PAYLOAD"
 
       - name: Attach the payload to the GitHub Release
         env:
