@@ -4,8 +4,7 @@ pkgname=lattice-ircd
 pkgver=0.1.1
 pkgrel=1
 pkgdesc="Post-quantum IRC server with mandatory ML-DSA mutual TLS"
-# Replace with the upstream project URL once it is published.
-url="https://aur.archlinux.org/packages/lattice-ircd"
+url="https://github.com/Mosaic-Software-SpA/lattice-ircd"
 arch=('x86_64' 'aarch64')
 license=('MIT' 'Apache-2.0')
 depends=('glibc' 'gcc-libs' 'openssl')
@@ -14,13 +13,9 @@ install="$pkgname.install"
 # aws-lc-sys compiles C objects; GCC LTO objects from a user's makepkg.conf
 # are not resolvable by rust-lld, so keep LTO off for this package.
 options=('!lto')
-# The release tarball is generated with:
-#   scripts/make-release-tarball.sh $pkgver packaging/aur/lattice-ircd
-# It is deterministic and excludes packaging/aur via .gitattributes.
-# Before uploading to the AUR, publish it and replace this entry with the
-# public URL, then update sha256sums. The service and sysusers files are AUR
-# auxiliary sources and stay local.
-source=("$pkgname-$pkgver.tar.gz"
+# The release tarball is generated deterministically by
+# scripts/make-release-tarball.sh and attached to the GitHub release.
+source=("$pkgname-$pkgver.tar.gz::https://github.com/Mosaic-Software-SpA/lattice-ircd/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz"
         "$pkgname.service"
         "$pkgname.sysusers")
 sha256sums=('434d287bcdb3bf59f7e5400cc4c17ad2e54e95ea1be5d4ebb6fbfe062faa9e06'

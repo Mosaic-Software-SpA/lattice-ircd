@@ -4,8 +4,7 @@ pkgname=lattice-ircd-bin
 pkgver=0.1.1
 pkgrel=1
 pkgdesc="Post-quantum IRC server with mandatory ML-DSA mutual TLS (prebuilt)"
-# Replace with the upstream project URL once it is published.
-url="https://aur.archlinux.org/packages/lattice-ircd-bin"
+url="https://github.com/Mosaic-Software-SpA/lattice-ircd"
 arch=('x86_64')
 license=('MIT' 'Apache-2.0')
 depends=('glibc' 'gcc-libs' 'openssl')
