@@ -83,6 +83,15 @@ jobs:
           gh release upload "$RELEASE_TAG" "/tmp/$PAYLOAD.tar.gz" \
             --repo "$GITHUB_REPOSITORY" --clobber
 
+      - name: Attach the source tarball to the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          scripts/make-release-tarball.sh "$VERSION" /tmp/source-dist
+          gh release upload "$RELEASE_TAG" \
+            "/tmp/source-dist/lattice-ircd-$VERSION.tar.gz" \
+            --repo "$GITHUB_REPOSITORY" --clobber
+
       - name: Build the lattice-ircd-bin package
         run: |
           install -d /tmp/aur-bin
