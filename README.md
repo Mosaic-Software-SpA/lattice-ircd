@@ -178,6 +178,8 @@ scripts            operator helpers
 
 ## Deployment checklist
 
+- Install the hardened systemd unit or the SysV init script from `packaging/`;
+  see `packaging/README.md` for the account, file layout, and commands.
 - Run as an unprivileged, dedicated user with no shell.
 - Keep `ca-key.pem` offline; the server needs only `ca.pem`, the server key, and
   the server certificate.

@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Hardened systemd and SysV init service definitions under `packaging/`, with
+  installation and deployment guidance.
 - A live end-to-end call/response suite that boots the real TLS listener and
   covers registration, messaging, channels, modes, queries, operator commands,
   rehash, and shutdown with real post-quantum mutual-TLS clients.
