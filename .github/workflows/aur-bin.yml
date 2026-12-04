@@ -99,8 +99,10 @@ jobs:
           runuser -u builder -- env HOME=/home/builder updpkgsums
           runuser -u builder -- env HOME=/home/builder sh -c 'makepkg --printsrcinfo > .SRCINFO'
           runuser -u builder -- env HOME=/home/builder makepkg -f --nodeps
-          bsdtar -tf ./*.pkg.tar.zst
-          namcap ./*.pkg.tar.zst || true
+          for package in ./*.pkg.tar.zst; do
+            bsdtar -tf "$package" >/dev/null
+            namcap "$package" || true
+          done
 
       - name: Upload the package and AUR metadata
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
