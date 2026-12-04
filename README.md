@@ -204,6 +204,11 @@ with `docker build --target tools -t lattice-ircd-tools .`, contains only the
 credential tool and a static OpenSSL 4.1.1; run it with a writable CA directory
 mounted at `/ca` and `--entrypoint /usr/local/bin/lattice-ircd-cert`.
 
+GHCR creates the package private. Anonymous pulls work only after an
+organization owner sets the package visibility to public once in the package
+settings; GitHub's REST Packages API has no visibility endpoint:
+<https://github.com/orgs/Mosaic-Software-SpA/packages/container/lattice-ircd/settings>.
+
 ## Repository layout
 
 ```text
