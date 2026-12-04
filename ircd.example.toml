@@ -1,0 +1,80 @@
+# ircd example configuration.
+#
+# Copy to ircd.toml and edit. Unknown keys are rejected and the whole file is
+# validated before any socket is bound; an unsafe combination refuses to start.
+#
+# Generate credentials with:
+#   ircd-cert init-ca      --dir dev-certs --name "Example IRC CA"
+#   ircd-cert issue-server --dir dev-certs --name irc.example.com --san IP:127.0.0.1
+#   ircd-cert issue-client --dir dev-certs --name alice
+#   ircd-cert hash-password        # for [[operator]].password_hash
+
+[server]
+# Must contain a dot and use only ASCII letters, digits, '.' and '-'.
+name = "irc.example.com"
+description = "Example post-quantum IRC server"
+network = "ExampleNet"
+# Optional MOTD file; a missing file logs a warning and serves an empty MOTD.
+motd_file = "motd.example.txt"
+# Optional Argon2id hash required in PASS before registration. Enables a
+# server-wide password on top of the mandatory client certificate.
+# password_hash = "$argon2id$v=19$m=19456,t=2,p=1$..."
+# Operator DIE and RESTART are disabled unless explicitly enabled here.
+allow_die = false
+allow_restart = false
+
+[limits]
+nick_length = 9
+channels_per_user = 10
+masks_per_channel = 50
+targets_per_message = 4
+sendq_bytes = 1048576
+ping_interval_s = 120
+ping_timeout_s = 240
+registration_timeout_s = 60
+nick_delay_s = 60
+
+[access]
+# Host masks matched against the numeric peer address.
+allow = ["*"]
+deny = []
+max_connections_per_ip = 5
+
+[tls]
+# Never enable this on a public interface. It exists for loopback testing only.
+allow_insecure_plaintext = false
+# Mandatory in this build; setting it to false is a validation error.
+require_client_cert = true
+handshake_timeout_s = 10
+# SHA-256 fingerprints of revoked client certificates, in sha256:<hex> form.
+revoked_fingerprints = []
+# Optional file with one fingerprint per line; '#' starts a comment.
+# revocation_file = "revoked.txt"
+
+[flood]
+enabled = true
+exempt_operators = true
+rate_per_second = 0.5
+burst = 5.0
+
+# A TLS listener requires all three files. The CA file is the trust anchor used
+# to verify client certificates; it is not the server certificate.
+[[listen]]
+host = "0.0.0.0"
+port = 6697
+tls = true
+cert_file = "dev-certs/server.pem"
+key_file = "dev-certs/server-key.pem"
+client_ca_file = "dev-certs/ca.pem"
+
+# Operator accounts. The host mask is matched against user@host, so restrict it
+# to the addresses or networks you administer.
+# [[operator]]
+# name = "admin"
+# host_mask = "*@198.51.100.7"
+# password_hash = "$argon2id$v=19$m=19456,t=2,p=1$..."
+
+[admin]
+location = "Somewhere"
+organisation = "Example Org"
+email = "admin@example.com"

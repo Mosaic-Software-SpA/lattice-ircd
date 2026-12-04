@@ -1,0 +1,28 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-03
+
+### Added
+
+- TLS 1.3-only listener with `X25519MLKEM768` as the sole key-exchange group.
+- Mandatory ML-DSA-65 mutual TLS authenticated against a configured client CA.
+- Post-handshake, pre-registration certificate revocation by SHA-256 fingerprint,
+  with inline and file-based lists reloadable via `REHASH`.
+- `ircd-cert` tool for ML-DSA CA creation, server/client issuance, inspection,
+  fingerprints, and Argon2id operator password hashing.
+- RFC 1459/2812/2811 IRC implementation: registration and welcome burst,
+  messaging, channels and modes, queries, and the operator surface.
+- Argon2id operator authentication with host masks and failed-attempt throttling.
+- Flood control, send-queue caps, per-IP connection caps, and registration,
+  PING, and handshake timeouts.
+- Fail-closed TOML configuration with unknown-field rejection.
+- Property-based tests over arbitrary input for the parser, serialiser, mask
+  matcher, validators, and case folding.
+- Real-socket integration tests proving acceptance of PQ mutual TLS and
+  rejection of anonymous, classical-only, and revoked clients.

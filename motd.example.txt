@@ -1,0 +1,3 @@
+Welcome to ExampleNet.
+This server accepts post-quantum mutual TLS clients only.
+All connections are encrypted with TLS 1.3 and X25519MLKEM768.

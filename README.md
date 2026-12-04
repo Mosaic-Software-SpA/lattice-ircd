@@ -1,0 +1,194 @@
+# ircd — a post-quantum IRC server
+
+`ircd` is a security-first IRC server whose default and only network transport is
+**TLS 1.3 with post-quantum key exchange and post-quantum mutual authentication**.
+A client that cannot complete that handshake — no certificate, a classical-only
+key exchange, a certificate from another CA, or a revoked certificate — never
+reaches the IRC protocol.
+
+The implementation follows RFC 1459/2812/2811/2813 and the project design
+document, and deliberately leaves out features that cannot be secured cheaply
+(server links, services, ident, reverse DNS, IRCv3).
+
+## Security properties
+
+| Property | Implementation |
+| --- | --- |
+| Transport | TLS 1.3 only (`rustls`, aws-lc-rs provider) |
+| Key exchange | `X25519MLKEM768` only; every other group is removed from the provider |
+| Server identity | ML-DSA-65 certificate issued by the configured CA, SAN checked by the client |
+| Client identity | Mandatory ML-DSA-65 client certificate signed by the configured CA (mTLS) |
+| Resumption / 0-RTT | Disabled (`send_tls13_tickets = 0`, `max_early_data_size = 0`) |
+| Handshake lifetime | Configurable deadline (default 10 s), then the socket is closed |
+| Revocation | SHA-256 certificate-fingerprint denylist, checked after the handshake; reloadable with `REHASH` |
+| Plaintext | Refused unless `[tls] allow_insecure_plaintext = true`; documented as loopback-test only |
+| Passwords | Argon2id PHC strings with an enforced cost-parameter floor; verification in constant time; `PASS`/`OPER` arguments zeroized |
+| Authentication throttling | Failed `OPER` attempts are throttled per user and address |
+| Flood control | Per-connection token bucket, drop-not-queue |
+| Memory bounds | Per-connection send queue cap, mask caps, channel/target caps, 512-byte frames |
+| Timeouts | Registration, PING liveness, and TLS handshake deadlines |
+| Logging | No message bodies at default level; no credentials, keys, or tokens |
+| Memory safety | `unsafe_code = "forbid"` workspace-wide; no `unwrap`/`expect`/`panic` in non-test code |
+| Parsing | The parser, serialiser, mask matcher, and validators are property-tested against arbitrary bytes |
+
+Certificate material never appears in the repository. Keys are created `0600` by
+`ircd-cert`; the server only reads them.
+
+## Requirements
+
+- Rust **1.100.0** (pinned by `rust-toolchain.toml`).
+- OpenSSL **4.x** (or ≥ 3.5 with ML-DSA enabled) for `ircd-cert` and the PQ test
+  fixtures. The server itself links no OpenSSL.
+
+## Quickstart
+
+```bash
+# 1. Build
+cargo build --release
+
+# 2. Create a CA, server certificate, and one client credential
+mkdir -p dev-certs
+cargo run -p ircd-cert -- init-ca --dir dev-certs --name "Example IRC CA"
+cargo run -p ircd-cert -- issue-server --dir dev-certs \
+    --name irc.example.com --san IP:127.0.0.1
+cargo run -p ircd-cert -- issue-client --dir dev-certs --name alice
+
+# 3. Configure and start
+cp ircd.example.toml ircd.toml   # edit server.name and paths
+cargo run --release -p ircd -- --config ircd.toml
+
+# 4. Connect (OpenSSL 4.x validates and presents the post-quantum certificate)
+openssl s_client -connect 127.0.0.1:6697 -tls1_3 \
+    -groups X25519MLKEM768 \
+    -cert dev-certs/alice.pem -key dev-certs/alice-key.pem \
+    -CAfile dev-certs/ca.pem -verify_return_error
+```
+
+`scripts/gen-certs.sh` performs step 2 with safe defaults.
+
+A failure to connect almost always means one of: the client sent no certificate,
+the client certificate was not signed by `client_ca_file`, the client offered only
+classical groups, or the fingerprint is in the revocation list. The server logs the
+reason at `warn` without logging certificate contents.
+
+## Configuration
+
+The server reads TOML with `deny_unknown_fields` and validates the whole file
+before binding any socket. Unknown keys, missing TLS material on a TLS listener,
+plaintext listeners without the explicit opt-in, malformed fingerprints, and
+non-Argon2id password hashes all fail closed at startup.
+
+See `ircd.example.toml` for a complete annotated file. The tables are:
+
+| Table | Purpose |
+| --- | --- |
+| `[server]` | Name (must contain a dot), description, network, MOTD path, optional registration password hash, `DIE`/`RESTART` gates |
+| `[limits]` | Nick/channel/mask/target caps, send queue bytes, PING and registration timeouts, KILL nickname delay |
+| `[access]` | Allow/deny host masks and the per-IP connection cap |
+| `[tls]` | Plaintext opt-in, mandatory client certificates, handshake timeout, inline and file-based revocation fingerprints |
+| `[flood]` | Token-bucket rate/burst and operator exemption |
+| `[[listen]]` | Bind address/port; a TLS listener requires `cert_file`, `key_file`, `client_ca_file` |
+| `[[operator]]` | Operator name, host mask, Argon2id hash |
+| `[admin]` | Contact details returned by `ADMIN` |
+
+Generate an operator hash interactively (never pass passwords on the command line):
+
+```bash
+cargo run -p ircd-cert -- hash-password
+```
+
+## Certificate authority and revocation
+
+`ircd-cert` is a thin, injection-proof wrapper around the system OpenSSL. It
+uses argument arrays (never a shell), refuses to overwrite existing keys or
+certificates, restricts private keys to `0600`, and validates every name and
+SAN before it reaches OpenSSL.
+
+```text
+init-ca        create an ML-DSA CA (ca.pem, ca-key.pem)
+issue-server   issue an ML-DSA server certificate with DNS/IP SANs
+issue-client   issue an ML-DSA client certificate (short validity recommended)
+show           print subject, issuer, dates, signature algorithm, fingerprint
+fingerprint    print the sha256:<hex> value used by the revocation list
+hash-password  read and confirm an operator password, print an Argon2id hash
+```
+
+To revoke a client, add its fingerprint to `[tls] revoked_fingerprints` or to the
+file named by `[tls] revocation_file`, then send `REHASH` as an operator. Revoked
+connections are refused immediately after the TLS handshake, before registration.
+The file accepts one `sha256:<hex>` (or bare 64-hex) value per line and `#`
+comments.
+
+Client certificates should be short-lived (90 days is the default) and unique per
+device or user. The server does not issue certificates at runtime; keep the CA key
+offline and issue credentials out of band.
+
+## Protocol support
+
+Implemented: registration (`PASS`, `NICK`, `USER`), welcome burst (`001`–`004`,
+`LUSERS`, `MOTD`), `PING`/`PONG`, `QUIT`, `PRIVMSG`, `NOTICE`, channel lifecycle
+(`JOIN`, `PART`, `TOPIC`, `NAMES`, `LIST`, `INVITE`, `KICK`), channel and user
+modes (`b e I k l a m n p q r s t v o`), queries (`WHO`, `WHOIS`, `WHOWAS`,
+`LUSERS`, `MOTD`, `VERSION`, `STATS`, `TIME`, `ADMIN`, `INFO`, `LINKS`, `TRACE`,
+`AWAY`, `ISON`, `USERHOST`), and the operator surface (`OPER`, `KILL`, `WALLOPS`,
+`REHASH`, config-gated `DIE`/`RESTART`).
+
+Deliberately unsupported: server-to-server links, services, IRCv3
+(`CAP`/`SASL`/message tags), ident, reverse DNS (numeric hosts are used),
+`SUMMON`/`USERS`/`SERVICE`/`SERVLIST`/`SQUERY` (rejected), and `!` safe channels
+(parsed and rejected with `476`).
+
+## Testing
+
+The suite is TDD-derived, with human-readable test names. It includes real-socket
+PQ handshakes, rejection tests for missing/classical/revoked credentials, protocol
+integration tests against an in-process server, and property tests over arbitrary
+bytes for every parser.
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo nextest run --all-features
+cargo test --doc --all-features
+cargo llvm-cov nextest --all-features --fail-under-lines 80
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+cargo deny check
+cargo build --release
+```
+
+Tests that need ML-DSA certificates skip with an explicit message when the system
+OpenSSL predates ML-DSA. Set `IRCD_REQUIRE_PQ_TESTS=1` to turn that skip into a
+failure; the dedicated CI job does so on a toolchain that supports ML-DSA.
+
+## Repository layout
+
+```text
+crates/ircd-core   pure protocol and state machine: parser, commands, modes,
+                   flood control, authentication, configuration validation
+crates/ircd        runtime: TLS policy, listeners, connection actor, config loading
+crates/ircd-cert   CA and credential issuance around the system OpenSSL
+docs/adr           architecture decisions
+scripts            operator helpers
+```
+
+## Deployment checklist
+
+- Run as an unprivileged, dedicated user with no shell.
+- Keep `ca-key.pem` offline; the server needs only `ca.pem`, the server key, and
+  the server certificate.
+- Mount certificate material read-only and verify `0600` key permissions.
+- Terminate only this server on the TLS port; do not place a TLS-terminating proxy
+  in front of it, which would remove the client certificate identity.
+- Set `RUST_LOG=ircd=info,ircd_core=info` (default) and ship logs to a protected
+  sink. Do not enable body-level debug logging in production.
+- Back up configuration and revocation data; never back up the CA key to an online
+  host.
+- Monitor `warn` events for handshake failures, revocations, send-queue overflows,
+  and flood drops.
+
+## License
+
+MIT OR Apache-2.0. See `LICENSE-MIT` and `LICENSE-APACHE`.
+
+Security reports: see `SECURITY.md`. Do not open a public issue for a
+vulnerability.

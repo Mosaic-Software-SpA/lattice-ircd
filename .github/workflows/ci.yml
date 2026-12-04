@@ -1,0 +1,79 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Turn a missing ML-DSA implementation into a failure: PQ coverage is required.
+  IRCD_REQUIRE_PQ_TESTS: "1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gauntlet:
+    name: gauntlet (OpenSSL 4, PQ tests required)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1; reads rust-toolchain.toml
+      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+      - uses: taiki-e/install-action@18101caa61cb89118e2ee749786f33c6d1f8a8cb # v2.90.9
+        with:
+          tool: cargo-nextest,cargo-llvm-cov,cargo-deny
+
+      - name: Cache OpenSSL 4
+        id: openssl-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/openssl
+          key: openssl-4.1.1-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Build OpenSSL 4.1.1
+        if: steps.openssl-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch openssl-4.1.1 https://github.com/openssl/openssl.git
+          test "$(git -C openssl rev-parse HEAD)" = "e6d19b7ea82019f3b12f1dc6c291e4d7bda36e39"
+          cd openssl
+          ./Configure --prefix="$RUNNER_TEMP/openssl" --libdir=lib no-docs no-tests
+          make -j"$(nproc)"
+          make install_sw
+
+      - name: Put OpenSSL 4 on PATH and verify ML-DSA
+        run: |
+          echo "$RUNNER_TEMP/openssl/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/openssl/bin/openssl" list -signature-algorithms | grep -q ML-DSA-65
+
+      # The gauntlet runs in the same order as AGENTS.md; each step must exit 0.
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo nextest run --all-features
+      - run: cargo test --doc --all-features
+      - run: cargo llvm-cov nextest --all-features --fail-under-lines 80
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+      - run: cargo deny check
+      - run: cargo build --release
+
+  version-bump:
+    name: version and changelog
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - name: Require a version bump and a changelog entry
+        run: |
+          git diff "origin/${{ github.base_ref }}" -- '**/Cargo.toml' | grep -q '^+version' \
+            || { echo "::error::PR must bump the workspace version"; exit 1; }
+          git diff --name-only "origin/${{ github.base_ref }}" | grep -q 'CHANGELOG.md' \
+            || { echo "::error::PR must update CHANGELOG.md"; exit 1; }
