@@ -36,10 +36,18 @@ jobs:
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
           test -n "$version"
-          test "$GITHUB_REF_TYPE" = "tag"
-          test "$GITHUB_REF_NAME" = "v$version"
-          echo "VERSION=$version" >> "$GITHUB_ENV"
-          echo "PAYLOAD=lattice-ircd-$version-x86_64" >> "$GITHUB_ENV"
+          if test "$GITHUB_REF_TYPE" = "tag"; then
+            test "$GITHUB_REF_NAME" = "v$version"
+            release_tag="$GITHUB_REF_NAME"
+          else
+            release_tag="v$version"
+            git rev-parse --verify "refs/tags/$release_tag" >/dev/null
+          fi
+          {
+            echo "VERSION=$version"
+            echo "PAYLOAD=lattice-ircd-$version-x86_64"
+            echo "RELEASE_TAG=$release_tag"
+          } >> "$GITHUB_ENV"
 
       - name: Test and build release binaries
         env:
@@ -68,11 +76,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
-            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
               --title "Lattice $VERSION" \
               --notes "Prebuilt x86_64 payload for the lattice-ircd-bin AUR package."
-          gh release upload "$GITHUB_REF_NAME" "/tmp/$PAYLOAD.tar.gz" \
+          gh release upload "$RELEASE_TAG" "/tmp/$PAYLOAD.tar.gz" \
             --repo "$GITHUB_REPOSITORY" --clobber
 
       - name: Build the lattice-ircd-bin package
@@ -86,10 +94,10 @@ jobs:
           cd /tmp/aur-bin
           sed -i "s|^pkgver=.*|pkgver=$VERSION|" PKGBUILD
           sed -i "s|^_github_repo=.*|_github_repo=$GITHUB_REPOSITORY|" PKGBUILD
-          updpkgsums
-          makepkg --printsrcinfo > .SRCINFO
           useradd -m builder
           chown -R builder:builder /tmp/aur-bin
+          runuser -u builder -- env HOME=/home/builder updpkgsums
+          runuser -u builder -- env HOME=/home/builder sh -c 'makepkg --printsrcinfo > .SRCINFO'
           runuser -u builder -- env HOME=/home/builder makepkg -f --nodeps
           bsdtar -tf ./*.pkg.tar.zst
           namcap ./*.pkg.tar.zst || true
