@@ -101,44 +101,29 @@ are recreated implicitly when the first user joins.
 
 ### 2.3 Layers
 
-```
-              ┌─────────────────────────────────────────────┐
-              │  Listeners: 6667 plaintext, 6697 TLS        │
-              └──────────────────┬──────────────────────────┘
-                                 │ accept()
-              ┌──────────────────▼──────────────────────────┐
-              │  Connection                                 │
-              │  - read buffer, CR-LF framing, 512 cap      │
-              │  - send queue + high-water mark             │
-              │  - flood timer, ping timer                  │
-              └──────────────────┬──────────────────────────┘
-                                 │ raw line
-              ┌──────────────────▼──────────────────────────┐
-              │  Parser        →  Message{prefix, cmd, params}
-              └──────────────────┬──────────────────────────┘
-                                 │
-              ┌──────────────────▼──────────────────────────┐
-              │  Dispatcher                                 │
-              │  - registration gate (451 / 462)            │
-              │  - permission gate (481 / 482 / 485)        │
-              │  - command table lookup (421 on miss)       │
-              └──────────────────┬──────────────────────────┘
-                                 │
-              ┌──────────────────▼──────────────────────────┐
-              │  Command handlers                           │
-              │  registration │ channel │ messaging │ query │
-              └────────┬──────────────────────┬─────────────┘
-                       │ read/write           │ emit
-              ┌────────▼───────────┐  ┌───────▼─────────────┐
-              │  State             │  │  Router             │
-              │  users, channels,  │  │  - target resolve   │
-              │  memberships,      │  │  - fan-out, dedupe  │
-              │  masks, history    │  │  - anon masking     │
-              └────────────────────┘  └───────┬─────────────┘
-                                              │ enqueue
-                                      ┌───────▼─────────────┐
-                                      │  Connection sendq   │
-                                      └─────────────────────┘
+```mermaid
+---
+config:
+  layout: elk
+---
+flowchart TD
+    L["Listeners<br/>6666 plaintext · 6697 TLS"]
+    C["Connection<br/>read buffer, CR-LF framing, 511-byte cap<br/>send queue + high-water mark<br/>flood timer, ping timer"]
+    P["Parser<br/>bytes to Message: prefix, command, params"]
+    D["Dispatcher<br/>registration gate 450 / 462<br/>permission gate 481 / 482 / 485<br/>command table lookup, 421 on miss"]
+    H["Command handlers<br/>registration · channel · messaging · query"]
+    S["State<br/>users, channels, memberships,<br/>masks, nick history"]
+    R["Router<br/>target resolution<br/>fan-out and dedupe<br/>anonymous masking"]
+    Q["Connection send queue"]
+
+    L -->|accept| C
+    C -->|raw line| P
+    P --> D
+    D --> H
+    H <-->|read / write| S
+    H -->|emit| R
+    R -->|enqueue| Q
+    Q -.->|flush when writable| C
 ```
 
 The Router is the seam that makes M6 possible. In v1 every target resolves to a local connection.
@@ -147,13 +132,13 @@ server", and nothing above it changes.
 
 ### 2.4 Design decisions and trade-offs
 
-| Decision | Alternative | Why |
-|---|---|---|
-| Single-threaded event loop | Thread per connection | The global state graph is touched by nearly every command; locking it is more expensive and more error-prone than serialising. Matches RFC 2813 §5.9. |
-| State in memory, no persistence | SQLite/Redis | Nothing in the protocol survives a restart. Persisting it would create state the network cannot reconcile. Config and MOTD are files; that is the only durable state. |
-| Router as an explicit component | Handlers write to sockets directly | Direct writes make M6 a rewrite. The Router is ~200 lines and buys the whole server-linking milestone. |
-| Command table (dict of name → handler) | if/elif chain | The command set is large (~40) and each entry needs metadata: min params, registration required, oper required, penalty seconds. A table holds the metadata next to the handler. |
-| Casefold on write, store both forms | Casefold on every comparison | Nick and channel lookups happen constantly; the casefolded key is the index key and the display form lives in the object. |
+| Decision                               | Alternative                        | Why                                                                                                                                                                              |
+|----------------------------------------|------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Single-threaded event loop             | Thread per connection              | The global state graph is touched by nearly every command; locking it is more expensive and more error-prone than serialising. Matches RFC 2813 §5.9.                            |
+| State in memory, no persistence        | SQLite/Redis                       | Nothing in the protocol survives a restart. Persisting it would create state the network cannot reconcile. Config and MOTD are files; that is the only durable state.            |
+| Router as an explicit component        | Handlers write to sockets directly | Direct writes make M6 a rewrite. The Router is ~200 lines and buys the whole server-linking milestone.                                                                           |
+| Command table (dict of name → handler) | if/elif chain                      | The command set is large (~40) and each entry needs metadata: min params, registration required, oper required, penalty seconds. A table holds the metadata next to the handler. |
+| Casefold on write, store both forms    | Casefold on every comparison       | Nick and channel lookups happen constantly; the casefolded key is the index key and the display form lives in the object.                                                        |
 
 ### 2.5 Message classes and delivery cost
 
@@ -198,6 +183,79 @@ Implement as a 256-entry translation table built once at import. Advertise the c
 Every nickname and channel-name key in every index is the folded form.
 
 ### 3.3 Entities
+
+```mermaid
+---
+config:
+  layout: elk
+---
+erDiagram
+    SERVER ||--o{ USER : introduces
+    CONNECTION ||--o| USER : "registers as"
+    USER ||--o{ MEMBERSHIP : joins
+    CHANNEL ||--o{ MEMBERSHIP : contains
+    CHANNEL ||--o{ MASK_ENTRY : "restricts via b, e, I"
+    USER }o--o{ CHANNEL : "invited to, one-shot"
+    USER ||--o{ NICK_HISTORY_ENTRY : "leaves behind"
+
+    CONNECTION {
+        string state "UNREGISTERED, REGISTERING, REGISTERED, CLOSING"
+        bool tls
+        bytes recv_buffer
+        deque send_queue "capped; overflow closes the connection"
+        float flood_timer "see 5.11"
+    }
+    USER {
+        string nick_folded PK "index key"
+        string nick "display form"
+        string username "tilde-prefixed if ident unverified"
+        string hostname "resolved, or numeric address"
+        set modes "i w o O r s Z"
+        string away_message "null when not away"
+    }
+    CHANNEL {
+        string name_folded PK "index key"
+        string name "display form"
+        char prefix "hash, ampersand, plus, bang"
+        string channel_id "5 chars, bang channels only"
+        set modes "a i m n q p s r t"
+        string key "mode k, members only"
+        int limit "mode l, members only"
+        string topic
+    }
+    MEMBERSHIP {
+        string user_nick_folded FK
+        string channel_name_folded FK
+        bool is_creator "mode O"
+        bool is_op "mode o"
+        bool has_voice "mode v"
+    }
+    MASK_ENTRY {
+        string channel_name_folded FK
+        char kind "b ban, e exception, I invite"
+        string mask "nick bang user at host, with wildcards"
+        string set_by
+        timestamp set_at
+    }
+    NICK_HISTORY_ENTRY {
+        string nick_folded FK "not unique; a deque per nick"
+        string username
+        string hostname
+        string realname
+        timestamp left_at
+    }
+    SERVER {
+        string name PK "63 chars max"
+        int hopcount "0 for self"
+        int token "per-link, not global"
+    }
+```
+
+`UNAVAILABLE_NAME` (folded name, kind, expiry) stands outside this graph deliberately: it holds
+names that no longer belong to any entity, which is the whole point of nick delay and channel delay.
+
+The diagram carries the shape; the block below is the authoritative field list, including the
+annotations an ER diagram cannot express.
 
 ```
 Connection
@@ -497,13 +555,26 @@ Pure functions, no state, no IO. This is where the fuzz tests point (§8.2).
 
 ### 5.5 Registration state machine
 
-```
-CONNECTED
-   │  PASS (optional, must precede the rest)
-   ▼
-   ├── NICK ──┐
-   │          ├──► both present ──► REGISTERED ──► welcome burst
-   └── USER ──┘
+```mermaid
+---
+config:
+  layout: elk
+---
+stateDiagram-v2
+    [*] --> Connected: TCP or TLS accepted
+    Connected --> Connected: PASS — optional, must precede NICK/USER, last one wins
+    Connected --> GotNick: NICK
+    Connected --> GotUser: USER
+    GotNick --> Complete: USER
+    GotUser --> Complete: NICK
+    Complete --> Registered: password check passes
+    Complete --> Closed: password wrong — 464, then close
+    Connected --> Closed: registration timeout
+    GotNick --> Closed: registration timeout
+    GotUser --> Closed: registration timeout
+    Registered --> Registered: welcome burst 001-004, LUSERS, MOTD
+    Registered --> Closed: QUIT, ERROR, or socket close
+    Closed --> [*]
 ```
 
 Details:

@@ -77,6 +77,38 @@ JSON
 If the API rejects an optional field on your plan, remove that field and retry.
 Private repositories require GitHub Advanced Security for secret scanning.
 
+## Code scanning triage
+
+CodeQL default setup scans the `rust` and `actions` languages on `main`, on
+pull requests, and weekly. The Rust default suite reports the test fixtures in
+`crates/*/tests/` as `rust/hard-coded-cryptographic-value` because a password
+literal reaches `hash_password` or `register_with_password`. Those are fake
+credentials used to exercise Argon2id; they are not secrets and do not ship.
+
+Dismiss those alerts with the GitHub reason `used in tests` and a comment such
+as `Test-only fixture password; not a production credential.` Do not rewrite the
+tests to hide the literals from the analyzer, and do not exclude test paths from
+analysis: CodeQL must still catch real mistakes there.
+
+```bash
+# One alert; the reason is recorded for the audit trail.
+gh api --method PATCH \
+  repos/Mosaic-Software-SpA/lattice-ircd/code-scanning/alerts/ALERT_NUMBER \
+  -f state=dismissed \
+  -f dismissed_reason='used in tests' \
+  -f dismissed_comment='Test-only fixture password; not a production credential.'
+```
+
+The current batch is:
+
+```text
+https://github.com/Mosaic-Software-SpA/lattice-ircd/security/code-scanning?query=is%3Aopen+rule%3Arust%2Fhard-coded-cryptographic-value
+```
+
+Any alert outside test code is a real finding. Production code must hash only
+credentials supplied at runtime; a literal hash or password in
+`crates/ircd-core/src/` or `crates/ircd/src/` is a defect to fix, not dismiss.
+
 ## Actions permissions
 
 Restrict Actions to GitHub-owned actions plus the SHA-pinned actions this
