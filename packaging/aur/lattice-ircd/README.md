@@ -34,14 +34,21 @@ makepkg -si         # build and install (resolves dependencies)
 ```
 
 The current `source` entry is a local release tarball generated with
-`git archive` from the branding commit, so the package builds from this
-checkout. On a machine whose Rust comes from rustup rather than the Arch
-packages, use `makepkg -f --nodeps` after installing the build tools.
+`scripts/make-release-tarball.sh`, so the package builds from this checkout.
+The script excludes `packaging/aur` via `.gitattributes`, sorts archive
+entries, fixes ownership and mtimes, and disables the gzip timestamp, so the
+checksum is reproducible. On a machine whose Rust comes from rustup rather
+than the Arch packages, use `makepkg -f --nodeps` after installing the build
+tools.
 
 ## Before uploading to the AUR
 
-1. Publish the release tarball (the `git archive` output) at a stable URL.
+1. Generate the release tarball and publish it at a stable URL:
+   ```bash
+   scripts/make-release-tarball.sh 0.1.0 dist
+   ```
 2. Replace the local `source` entry with that URL and update `sha256sums`.
+   `sha256sum dist/lattice-ircd-0.1.0.tar.gz` prints the deterministic hash.
 3. Regenerate metadata and validate:
    ```bash
    makepkg --printsrcinfo > .SRCINFO
