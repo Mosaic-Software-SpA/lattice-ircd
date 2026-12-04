@@ -55,5 +55,16 @@ independent of those factors and is verified by the PKGBUILD.
 
 `packaging/aur` is excluded from release source archives through
 `.gitattributes export-ignore`; `scripts/make-release-tarball.sh` additionally
-sorts entries, fixes ownership and mtimes, and disables the gzip timestamp so the
-tarball checksum is stable across packaging-only commits.
+sorts entries, fixes ownership and mtimes, normalizes file modes so the
+caller's umask cannot leak into the archive, writes a GNU-format tar, and
+disables the gzip timestamp. The checksum is therefore stable across
+packaging-only commits.
+
+## Source archives
+
+The `aur-bin` workflow publishes `lattice-ircd-<version>.tar.gz` when it is
+triggered by a `v*` tag and prints its SHA-256 in the job summary. The
+`lattice-ircd` AUR PKGBUILD must use that checksum, because the archive the
+PKGBUILD downloads is the one the workflow published. Manual
+`workflow_dispatch` runs deliberately do not overwrite the source asset, so a
+retry cannot change a checksum that AUR already trusts.
