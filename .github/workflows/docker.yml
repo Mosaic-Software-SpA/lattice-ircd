@@ -151,3 +151,35 @@ jobs:
               "$IMAGE:sha-$short-amd64" \
               "$IMAGE:sha-$short-arm64"
           fi
+
+      - name: Verify the published manifest
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          short=$(git rev-parse --short=7 HEAD)
+          publish_release=false
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            publish_release=true
+          fi
+          if [ "${{ github.event.inputs.release }}" = "true" ] && [ "${{ github.ref_name }}" = "main" ]; then
+            publish_release=true
+          fi
+          if [ "$publish_release" = "true" ]; then
+            ref="$IMAGE:$version"
+          elif [ "${{ github.ref_name }}" = "main" ]; then
+            ref="$IMAGE:main"
+          else
+            ref="$IMAGE:sha-$short"
+          fi
+          docker buildx imagetools inspect "$ref" | tee /tmp/manifest.txt
+          grep -q "linux/amd64" /tmp/manifest.txt
+          grep -q "linux/arm64" /tmp/manifest.txt
+
+      - name: Make the GHCR package public
+        if: (github.ref_type == 'tag') || (github.event.inputs.release == 'true' && github.ref_name == 'main')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api --method PATCH \
+            "orgs/$GITHUB_REPOSITORY_OWNER/packages/container/lattice-ircd" \
+            -f visibility=public \
+            || echo "::warning::Could not change package visibility; set it in the package settings."
