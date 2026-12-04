@@ -4,6 +4,23 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-04
+
+### Added
+
+- Private security reporting guidance with the maintainer's OpenPGP key and
+  fingerprint-based encryption instructions (`docs/security/reporting.md`).
+- GitHub issue forms, Dependabot configuration, and repository setup commands
+  for secure settings, branch protection, and release-tag protection.
+- `scripts/reproducible-build.sh` and the `reproducible` workflow: two isolated
+  release builds are compared byte for byte.
+
+### Fixed
+
+- The `aur-bin` workflow no longer fails in the Arch container on git's dubious
+  ownership check; `gh release` commands now pass `--repo` and do not depend on
+  local git discovery.
+
 ## [Unreleased]
 
 ### Changed

@@ -168,6 +168,14 @@ Tests that need ML-DSA certificates skip with an explicit message when the syste
 OpenSSL predates ML-DSA. Set `IRCD_REQUIRE_PQ_TESTS=1` to turn that skip into a
 failure; the dedicated CI job does so on a toolchain that supports ML-DSA.
 
+## Reproducible builds
+
+`scripts/reproducible-build.sh` builds the release binaries twice from different
+source paths and fails unless the outputs are byte-for-byte identical. The
+`reproducible` workflow runs this on every `v*` tag; prebuilt release payloads
+include a `SHA256SUMS` file. See [`docs/reproducible-builds.md`](docs/reproducible-builds.md)
+for the exact normalization and limitations.
+
 ## Repository layout
 
 ```text

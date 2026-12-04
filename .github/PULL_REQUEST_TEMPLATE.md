@@ -9,6 +9,7 @@
 - [ ] Failure modes are fail-closed; no control silently disables on error.
 - [ ] No credentials, message bodies, or private keys are logged or committed.
 - [ ] New dependencies are justified and pass `cargo deny check`.
+- [ ] Security-relevant reports use the private channel in `SECURITY.md`, not this PR.
 
 ## Validation
 
@@ -22,8 +23,10 @@ Paste the commands and their exit status. All must pass locally, in this order:
 - [ ] `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features`
 - [ ] `cargo deny check`
 - [ ] `cargo build --release`
+- [ ] `scripts/reproducible-build.sh` for release-affecting changes
 
 ## Release
 
 - [ ] Workspace version bumped.
 - [ ] `CHANGELOG.md` updated.
+- [ ] AUR `pkgver` and source checksum updated if the release tarball changed.

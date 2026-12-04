@@ -61,6 +61,7 @@ jobs:
           install -Dm644 CHANGELOG.md "$root/usr/share/doc/lattice-ircd/CHANGELOG.md"
           install -Dm644 LICENSE-MIT "$root/usr/share/licenses/lattice-ircd-bin/LICENSE-MIT"
           install -Dm644 LICENSE-APACHE "$root/usr/share/licenses/lattice-ircd-bin/LICENSE-APACHE"
+          ( cd "$root" && sha256sum usr/bin/lattice-ircd usr/bin/lattice-ircd-cert > SHA256SUMS )
           tar -czf "/tmp/$PAYLOAD.tar.gz" -C /tmp "$PAYLOAD"
 
       - name: Attach the payload to the GitHub Release

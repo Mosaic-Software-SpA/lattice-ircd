@@ -1,0 +1,44 @@
+name: Feature request
+description: Propose a change to Lattice.
+title: "[feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Security-sensitive changes need an ADR and an explicit threat-model
+        review. Do not disclose an unpatched vulnerability here.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What operational or security problem does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: Describe the behavior, configuration, and protocol impact.
+    validations:
+      required: true
+  - type: textarea
+    id: security
+    attributes:
+      label: Security impact
+      description: Which invariants in CONTRIBUTING.md or SECURITY.md does this touch?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: Confirmations
+      options:
+        - label: I searched existing issues and discussions.
+          required: true
+        - label: I understand that scope additions need an ADR and maintainer approval.
+          required: true

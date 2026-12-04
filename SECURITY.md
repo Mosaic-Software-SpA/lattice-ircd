@@ -2,17 +2,23 @@
 
 ## Reporting a vulnerability
 
-Do **not** open a public issue for a vulnerability. Report it privately through
-the repository's private security-advisory feature (or the contact channel
-through which you obtained the source). Include:
+Do **not** open a public issue for a vulnerability. Use the private advisory
+form or an OpenPGP-encrypted email:
 
-- affected version or commit,
-- a description of the impact and the security invariant it breaks,
-- reproduction steps or a proof of concept,
-- the platform, Rust version, and OpenSSL version used.
+- private advisory:
+  <https://github.com/Mosaic-Software-SpA/lattice-ircd/security/advisories/new>
+- encrypted email instructions:
+  [`docs/security/reporting.md`](docs/security/reporting.md)
+- current primary key fingerprint:
+  `C955 8BA1 A9A3 33C5 ECE0  6D98 5335 F9AC 431B C24B`
+  (`5335F9AC431BC24B`)
 
-You should receive an acknowledgement and a triage decision. Please allow time
-for a fix and a coordinated disclosure before publishing details.
+The full public key bundle is `docs/security/cassidy-marble.asc`. It contains
+historical keys; verify the full fingerprint before encrypting. Include the
+affected version/commit, impact, reproduction, and platform details described in
+the reporting guide. You should receive an acknowledgement and a triage
+decision. Please allow time for a fix and coordinated disclosure before
+publishing details.
 
 ## Supported versions
 
