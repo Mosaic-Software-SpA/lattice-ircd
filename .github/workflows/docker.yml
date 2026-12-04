@@ -1,0 +1,153 @@
+name: docker
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths:
+      - 'Dockerfile'
+      - '.dockerignore'
+      - '.github/workflows/docker.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**'
+      - 'ircd.example.toml'
+      - 'motd.example.txt'
+      - 'README.md'
+      - 'SECURITY.md'
+      - 'CHANGELOG.md'
+      - 'LICENSE-*'
+  pull_request:
+    paths:
+      - 'Dockerfile'
+      - '.dockerignore'
+      - '.github/workflows/docker.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**'
+      - 'ircd.example.toml'
+      - 'motd.example.txt'
+      - 'README.md'
+      - 'SECURITY.md'
+      - 'CHANGELOG.md'
+      - 'LICENSE-*'
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Publish :<version> and :latest from main
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: ghcr.io/mosaic-software-spa/lattice-ircd
+
+jobs:
+  build:
+    name: build ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Derive version
+        id: meta
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          test -n "$version"
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            test "${{ github.ref_name }}" = "v$version"
+          fi
+          {
+            echo "version=$version"
+            echo "short=$(git rev-parse --short=7 HEAD)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Build and smoke-test the image
+        if: github.event_name == 'pull_request'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          epoch=$(git log -1 --format=%ct)
+          docker buildx build --platform "linux/${{ matrix.arch }}" \
+            --build-arg VERSION="$VERSION" \
+            --build-arg REVISION="$GITHUB_SHA" \
+            --build-arg SOURCE_DATE_EPOCH="$epoch" \
+            --tag lattice-ircd:ci --load .
+          docker run --rm --entrypoint /usr/local/bin/lattice-ircd lattice-ircd:ci --version
+          docker run --rm --entrypoint /usr/local/bin/lattice-ircd-cert lattice-ircd:ci --version
+          docker run --rm --entrypoint /opt/openssl/bin/openssl lattice-ircd:ci version
+
+      - name: Build and push the per-architecture image
+        if: github.event_name != 'pull_request'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          SHORT: ${{ steps.meta.outputs.short }}
+        run: |
+          epoch=$(git log -1 --format=%ct)
+          docker buildx build --platform "linux/${{ matrix.arch }}" \
+            --build-arg VERSION="$VERSION" \
+            --build-arg REVISION="$GITHUB_SHA" \
+            --build-arg SOURCE_DATE_EPOCH="$epoch" \
+            --tag "$IMAGE:sha-$SHORT-${{ matrix.arch }}" \
+            --push .
+
+  manifest:
+    name: publish manifest
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Publish the multi-architecture tags
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          short=$(git rev-parse --short=7 HEAD)
+          publish_release=false
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            publish_release=true
+          fi
+          if [ "${{ github.event.inputs.release }}" = "true" ] && [ "${{ github.ref_name }}" = "main" ]; then
+            publish_release=true
+          fi
+          if [ "$publish_release" = "true" ]; then
+            docker buildx imagetools create \
+              --tag "$IMAGE:$version" \
+              --tag "$IMAGE:latest" \
+              "$IMAGE:sha-$short-amd64" \
+              "$IMAGE:sha-$short-arm64"
+          elif [ "${{ github.ref_name }}" = "main" ]; then
+            docker buildx imagetools create \
+              --tag "$IMAGE:main" \
+              "$IMAGE:sha-$short-amd64" \
+              "$IMAGE:sha-$short-arm64"
+          else
+            docker buildx imagetools create \
+              --tag "$IMAGE:sha-$short" \
+              "$IMAGE:sha-$short-amd64" \
+              "$IMAGE:sha-$short-arm64"
+          fi

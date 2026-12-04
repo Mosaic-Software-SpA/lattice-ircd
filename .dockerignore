@@ -1,0 +1,12 @@
+.git
+.github
+.gitignore
+target
+dev-certs
+.tmp-cert-test
+docs
+doc
+web
+packaging
+*.pkg.tar.*
+*.tar.gz
