@@ -176,6 +176,28 @@ source paths and fails unless the outputs are byte-for-byte identical. The
 include a `SHA256SUMS` file. See [`docs/reproducible-builds.md`](docs/reproducible-builds.md)
 for the exact normalization and limitations.
 
+## Container image
+
+Multi-architecture images (`linux/amd64`, `linux/arm64`) are built on native
+GitHub runners and published to GHCR on release tags as
+`ghcr.io/mosaic-software-spa/lattice-ircd:<version>` and `:latest`. The image
+runs as the unprivileged `lattice` user (UID/GID 999), includes a statically
+linked OpenSSL 4.1.1 CLI for ML-DSA credentials, and never contains the CA
+private key. Configuration and certificates are mounted read-only:
+
+```bash
+docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
+  -p 6697:6697 \
+  -v /etc/lattice-ircd/ircd.toml:/etc/lattice-ircd/ircd.toml:ro \
+  -v /etc/lattice-ircd/certs:/etc/lattice-ircd/certs:ro \
+  ghcr.io/mosaic-software-spa/lattice-ircd:0.1.1
+```
+
+The container starts only when `ircd.toml` exists and validates; generate all
+credentials on the CA host with `lattice-ircd-cert`, then mount only the server
+certificate, server key, and `ca.pem`. The example configuration is available
+inside the image at `/etc/lattice-ircd/ircd.toml.example`.
+
 ## Repository layout
 
 ```text
