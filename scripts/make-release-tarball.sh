@@ -9,6 +9,11 @@
 # disables the gzip timestamp, so the checksum is reproducible.
 set -eu
 
+# Keep the archive independent of the caller's umask and locale.
+umask 022
+LC_ALL=C
+export LC_ALL
+
 VERSION=${1:-}
 if [ -z "$VERSION" ]; then
     VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
@@ -25,8 +30,14 @@ trap 'rm -rf "$STAGE"' EXIT INT TERM
 mkdir -p "$STAGE/$ROOT"
 git archive --format=tar HEAD | tar -x -C "$STAGE/$ROOT"
 
+# git archive stores 644/755, but extraction can apply the caller's umask.
+# Normalize so the same commit always produces the same modes.
+find "$STAGE/$ROOT" -type d -exec chmod 755 {} +
+find "$STAGE/$ROOT" -type f -perm -u+x -exec chmod 755 {} +
+find "$STAGE/$ROOT" -type f ! -perm -u+x -exec chmod 644 {} +
+
 mkdir -p "$OUTPUT_DIR"
-tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
+tar --format=gnu --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
     -C "$STAGE" -cf - "$ROOT" | gzip -n -9 > "$OUTPUT_DIR/$ROOT.tar.gz"
 
 echo "$OUTPUT_DIR/$ROOT.tar.gz"
