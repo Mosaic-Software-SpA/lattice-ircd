@@ -23,7 +23,7 @@ options=('!lto')
 source=("$pkgname-$pkgver.tar.gz"
         "$pkgname.service"
         "$pkgname.sysusers")
-sha256sums=('e5acffbe17e62cbb14bbbd96edd059710acf2d64f7114f3e51d5839f2f070c55'
+sha256sums=('68db321c7ad2e25a6890fb51fde7604d31fcfee34499762c1b49be0770ac6c28'
             'e6f0f9a0e59191dcfa96b1aa9c6865fe93a2842d698021a72aedcc41d3b239a5'
             'fc24b933e5d26343405362c677bc82cb24ee5568a8b92727a06a68092429f95c')
 
