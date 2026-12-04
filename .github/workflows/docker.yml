@@ -189,12 +189,14 @@ jobs:
           grep -q "linux/amd64" /tmp/manifest.txt
           grep -q "linux/arm64" /tmp/manifest.txt
 
-      - name: Make the GHCR package public
+      - name: Note the one-time package visibility setting
         if: (github.ref_type == 'tag') || (github.event.inputs.release == 'true' && github.ref_name == 'main')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh api --method PATCH \
-            "orgs/$GITHUB_REPOSITORY_OWNER/packages/container/lattice-ircd" \
-            -f visibility=public \
-            || echo "::warning::Could not change package visibility; set it in the package settings."
+          {
+            echo "### Container image published"
+            echo ""
+            echo "GHCR creates packages private. GitHub's REST Packages API has no"
+            echo "visibility endpoint; an organization owner must set the package"
+            echo "visibility to public once in the package settings:"
+            echo "https://github.com/orgs/Mosaic-Software-SpA/packages/container/lattice-ircd/settings"
+          } >> "$GITHUB_STEP_SUMMARY"
