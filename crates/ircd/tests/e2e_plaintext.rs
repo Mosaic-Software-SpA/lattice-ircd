@@ -7,15 +7,10 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use support::TestCerts;
+use support::{TestCerts, free_port};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
-
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    listener.local_addr().unwrap().port()
-}
 
 fn write_config(directory: &tempfile::TempDir, motd: &Path, port: u16) -> PathBuf {
     let config = directory.path().join("ircd.toml");

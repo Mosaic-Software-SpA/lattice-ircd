@@ -10,17 +10,12 @@ use std::time::Duration;
 
 use ircd::tls::{certificate_fingerprint_hex, client_config, load_certificates};
 use rustls_pki_types::ServerName;
-use support::TestCerts;
+use support::{TestCerts, free_port};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
-
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    listener.local_addr().unwrap().port()
-}
 
 fn write_config(
     certs: &TestCerts,

@@ -14,10 +14,11 @@
     unreachable_pub
 )]
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use ircd_core::config::{Config, ListenerConfig, OperatorConfig};
@@ -183,10 +184,22 @@ fn run(command: &mut Command) {
     );
 }
 
-/// Return an ephemeral loopback port.
+/// Return an ephemeral loopback port that this test process has not used.
+///
+/// Tests run in parallel threads. Two calls that close their probe listener
+/// could otherwise receive the same port and one server would silently bind
+/// the other's address. Ports stay reserved for the life of the process.
 pub fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    listener.local_addr().unwrap().port()
+    static USED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+    let used = USED.get_or_init(|| Mutex::new(HashSet::new()));
+    loop {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        if used.lock().unwrap().insert(port) {
+            return port;
+        }
+    }
 }
 
 /// A shared Argon2id hash for the test operator password `oper-secret`.
