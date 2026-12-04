@@ -1,0 +1,234 @@
+//! End-to-end tests for the `ircd-cert` command.
+//!
+//! Each test drives the real binary and inspects the generated X.509 material
+//! with the system OpenSSL, so the tests prove the certificates are actually
+//! usable rather than merely present.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+use std::sync::OnceLock;
+
+fn cert_tool(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ircd-cert"))
+        .args(args)
+        .output()
+        .expect("the ircd-cert binary must be built before the test runs")
+}
+
+fn stderr_of(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn openssl_text(cert: &Path) -> String {
+    let output = Command::new("openssl")
+        .args(["x509", "-in"])
+        .arg(cert)
+        .args(["-noout", "-text"])
+        .output()
+        .expect("openssl must be installed");
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[cfg(unix)]
+fn unix_mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// Return whether the system OpenSSL can issue ML-DSA certificates.
+///
+/// Stock CI images may ship OpenSSL 3.0, which predates ML-DSA; those runs
+/// skip with a clear message unless `IRCD_REQUIRE_PQ_TESTS` forbids skipping.
+#[allow(clippy::print_stderr)]
+fn require_mldsa() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    let available = *AVAILABLE.get_or_init(|| {
+        Command::new("openssl")
+            .args(["list", "-signature-algorithms"])
+            .output()
+            .is_ok_and(|output| {
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("ML-DSA-65")
+            })
+    });
+    if !available {
+        let message = "SKIP: needs OpenSSL with ML-DSA support (OpenSSL >= 3.5)";
+        assert!(
+            std::env::var_os("IRCD_REQUIRE_PQ_TESTS").is_none(),
+            "{message}; IRCD_REQUIRE_PQ_TESTS is set, so skipping is forbidden"
+        );
+        eprintln!("{message}");
+    }
+    available
+}
+
+#[test]
+fn init_ca_creates_an_mldsa65_ca_with_owner_only_key_permissions() {
+    if !require_mldsa() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let out = cert_tool(&[
+        "init-ca",
+        "--dir",
+        dir.path().to_str().unwrap(),
+        "--name",
+        "Test CA",
+    ]);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+
+    let ca = dir.path().join("ca.pem");
+    let key = dir.path().join("ca-key.pem");
+    assert!(ca.exists());
+    assert!(key.exists());
+
+    let text = openssl_text(&ca);
+    assert!(text.contains("Signature Algorithm: ML-DSA-65"));
+    assert!(text.contains("CA:TRUE"));
+
+    #[cfg(unix)]
+    assert_eq!(
+        unix_mode(&key),
+        0o600,
+        "a world-readable CA key is a breach"
+    );
+}
+
+#[test]
+fn issue_server_certificate_has_mldsa65_signature_and_localhost_san() {
+    if !require_mldsa() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    assert!(
+        cert_tool(&["init-ca", "--dir", path, "--name", "Test CA"])
+            .status
+            .success()
+    );
+
+    let out = cert_tool(&[
+        "issue-server",
+        "--dir",
+        path,
+        "--name",
+        "localhost",
+        "--san",
+        "IP:127.0.0.1",
+    ]);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+
+    let text = openssl_text(&dir.path().join("server.pem"));
+    assert!(text.contains("Signature Algorithm: ML-DSA-65"));
+    assert!(text.contains("DNS:localhost"));
+    assert!(text.contains("IP Address:127.0.0.1"));
+    assert!(text.contains("TLS Web Server Authentication"));
+    assert!(text.contains("Issuer: CN=Test CA"));
+
+    #[cfg(unix)]
+    assert_eq!(unix_mode(&dir.path().join("server-key.pem")), 0o600);
+}
+
+#[test]
+fn issue_client_certificate_is_signed_by_the_ca_for_client_auth() {
+    if !require_mldsa() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    assert!(
+        cert_tool(&["init-ca", "--dir", path, "--name", "Test CA"])
+            .status
+            .success()
+    );
+
+    let out = cert_tool(&["issue-client", "--dir", path, "--name", "alice"]);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+
+    let text = openssl_text(&dir.path().join("alice.pem"));
+    assert!(text.contains("Signature Algorithm: ML-DSA-65"));
+    assert!(text.contains("TLS Web Client Authentication"));
+    assert!(text.contains("Issuer: CN=Test CA"));
+}
+
+#[test]
+fn show_reports_a_lowercase_sha256_fingerprint_in_config_format() {
+    if !require_mldsa() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    assert!(
+        cert_tool(&["init-ca", "--dir", path, "--name", "Test CA"])
+            .status
+            .success()
+    );
+    assert!(
+        cert_tool(&["issue-client", "--dir", path, "--name", "alice"])
+            .status
+            .success()
+    );
+
+    let cert = dir.path().join("alice.pem");
+    let out = cert_tool(&["show", "--cert", cert.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+
+    let fingerprint = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("fingerprint="))
+        .expect("show must print a fingerprint line");
+    let hex = fingerprint
+        .strip_prefix("sha256:")
+        .expect("fingerprints use the sha256: prefix");
+    assert_eq!(hex.len(), 64);
+    assert!(
+        hex.chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    );
+
+    let standalone = cert_tool(&["fingerprint", "--cert", cert.to_str().unwrap()]);
+    assert!(standalone.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&standalone.stdout).trim(),
+        fingerprint
+    );
+}
+
+#[test]
+fn rejects_names_that_could_inject_subject_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+
+    let out = cert_tool(&[
+        "issue-server",
+        "--dir",
+        path,
+        "--name",
+        "../../evil/CN=attacker",
+    ]);
+    assert!(!out.status.success(), "path traversal must be refused");
+    assert!(!dir.path().join("evil").exists());
+}
+
+#[test]
+fn refuses_to_overwrite_an_existing_ca() {
+    if !require_mldsa() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    assert!(
+        cert_tool(&["init-ca", "--dir", path, "--name", "First CA"])
+            .status
+            .success()
+    );
+    let second = cert_tool(&["init-ca", "--dir", path, "--name", "Second CA"]);
+    assert!(
+        !second.status.success(),
+        "silently replacing a trust anchor is a security hazard"
+    );
+}

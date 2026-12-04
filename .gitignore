@@ -1,0 +1,6 @@
+/target
+/docs/state/
+/dev-certs/
+/.tmp-cert-test/
+/ircd.toml
+*.log

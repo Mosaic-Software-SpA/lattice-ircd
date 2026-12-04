@@ -1,0 +1,20 @@
+[package]
+name = "ircd-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+argon2 = "0.6.0"
+serde = { version = "1.0.229", features = ["derive"] }
+thiserror = "2.0.21"
+zeroize = { version = "1.9.2", features = ["derive"] }
+
+[dev-dependencies]
+proptest = "1.12.0"
+tempfile = "3.27.0"
+toml = "1.2.3"
