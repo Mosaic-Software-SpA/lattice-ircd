@@ -139,6 +139,9 @@ jobs:
     steps:
       - name: Install Arch build tools
         run: |
+          # GitHub's container sandbox blocks pacman's Landlock ruleset; this
+          # container is disposable and only used for the build.
+          sed -i "/^\[options\]/a DisableSandbox" /etc/pacman.conf
           pacman -Syu --noconfirm --needed \
             base-devel git rust cmake clang perl openssl curl zstd github-cli
 
