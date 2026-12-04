@@ -2,3 +2,4 @@
 # archive. Excluding them keeps a source tarball checksum independent of the
 # PKGBUILD that verifies it.
 /packaging/aur export-ignore
+/.github export-ignore

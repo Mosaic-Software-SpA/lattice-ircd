@@ -29,6 +29,9 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Mark the workspace safe for git
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
       - name: Validate tag and workspace version
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
@@ -58,17 +61,19 @@ jobs:
           install -Dm644 CHANGELOG.md "$root/usr/share/doc/lattice-ircd/CHANGELOG.md"
           install -Dm644 LICENSE-MIT "$root/usr/share/licenses/lattice-ircd-bin/LICENSE-MIT"
           install -Dm644 LICENSE-APACHE "$root/usr/share/licenses/lattice-ircd-bin/LICENSE-APACHE"
+          ( cd "$root" && sha256sum usr/bin/lattice-ircd usr/bin/lattice-ircd-cert > SHA256SUMS )
           tar -czf "/tmp/$PAYLOAD.tar.gz" -C /tmp "$PAYLOAD"
 
       - name: Attach the payload to the GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
-            gh release create "$GITHUB_REF_NAME" \
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
               --title "Lattice $VERSION" \
               --notes "Prebuilt x86_64 payload for the lattice-ircd-bin AUR package."
-          gh release upload "$GITHUB_REF_NAME" "/tmp/$PAYLOAD.tar.gz" --clobber
+          gh release upload "$GITHUB_REF_NAME" "/tmp/$PAYLOAD.tar.gz" \
+            --repo "$GITHUB_REPOSITORY" --clobber
 
       - name: Build the lattice-ircd-bin package
         run: |

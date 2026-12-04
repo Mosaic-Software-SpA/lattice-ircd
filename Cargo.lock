@@ -436,7 +436,7 @@ dependencies = [
 
 [[package]]
 name = "ircd"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -455,7 +455,7 @@ dependencies = [
 
 [[package]]
 name = "ircd-cert"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -466,7 +466,7 @@ dependencies = [
 
 [[package]]
 name = "ircd-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "argon2",
  "proptest",

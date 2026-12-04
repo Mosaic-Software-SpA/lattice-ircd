@@ -1,7 +1,7 @@
 # Maintainer: Cassidy Marble <cassidy@marble.sh>
 # shellcheck disable=SC2034,SC2154
 pkgname=lattice-ircd
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc="Post-quantum IRC server with mandatory ML-DSA mutual TLS"
 # Replace with the upstream project URL once it is published.
@@ -23,7 +23,7 @@ options=('!lto')
 source=("$pkgname-$pkgver.tar.gz"
         "$pkgname.service"
         "$pkgname.sysusers")
-sha256sums=('ba3b1ed87f3ef13a23fca86c1fa61648e2859c495f9f1d68294eb90476d4ea3b'
+sha256sums=('434d287bcdb3bf59f7e5400cc4c17ad2e54e95ea1be5d4ebb6fbfe062faa9e06'
             'e6f0f9a0e59191dcfa96b1aa9c6865fe93a2842d698021a72aedcc41d3b239a5'
             'fc24b933e5d26343405362c677bc82cb24ee5568a8b92727a06a68092429f95c')
 

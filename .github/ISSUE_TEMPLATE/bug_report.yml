@@ -1,0 +1,80 @@
+name: Bug report
+description: Report a reproducible defect in Lattice.
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Do not report security vulnerabilities here.** Use the private
+        advisory link or the OpenPGP-encrypted email instructions in
+        `SECURITY.md`. Public issues are not a secure channel.
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: Tag, commit, or AUR package version.
+      placeholder: "0.1.1 or 8932311"
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: Installation
+      options:
+        - AUR source package (lattice-ircd)
+        - AUR prebuilt package (lattice-ircd-bin)
+        - Built from source
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - TLS / post-quantum transport
+        - IRC protocol or state
+        - Configuration or validation
+        - Packaging or service units
+        - Documentation
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: What went wrong? Include the security invariant if relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: Exact commands, configuration (redacted), and client behavior.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Remove credentials, private keys, client certificates, and message contents.
+      render: text
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: Confirmations
+      options:
+        - label: I removed secrets and private material from this report.
+          required: true
+        - label: This is not a security vulnerability, or I have already used the private channel.
+          required: true
+        - label: I searched existing issues and discussions.
+          required: true
