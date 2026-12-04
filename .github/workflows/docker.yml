@@ -95,7 +95,13 @@ jobs:
             --tag lattice-ircd:ci --load .
           docker run --rm --entrypoint /usr/local/bin/lattice-ircd lattice-ircd:ci --version
           docker run --rm --entrypoint /usr/local/bin/lattice-ircd-cert lattice-ircd:ci --version
-          docker run --rm --entrypoint /opt/openssl/bin/openssl lattice-ircd:ci version
+          docker run --rm --entrypoint /usr/local/bin/openssl lattice-ircd:ci version
+          docker run --rm --entrypoint /usr/local/bin/openssl lattice-ircd:ci \
+            list -signature-algorithms | grep -q ML-DSA-65
+          if docker run --rm --entrypoint /bin/sh lattice-ircd:ci -c true 2>/dev/null; then
+            echo "image unexpectedly contains /bin/sh" >&2
+            exit 1
+          fi
 
       - name: Build and push the per-architecture image
         if: github.event_name != 'pull_request'

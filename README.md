@@ -180,10 +180,12 @@ for the exact normalization and limitations.
 
 Multi-architecture images (`linux/amd64`, `linux/arm64`) are built on native
 GitHub runners and published to GHCR on release tags as
-`ghcr.io/mosaic-software-spa/lattice-ircd:<version>` and `:latest`. The image
-runs as the unprivileged `lattice` user (UID/GID 999), includes a statically
-linked OpenSSL 4.1.1 CLI for ML-DSA credentials, and never contains the CA
-private key. Configuration and certificates are mounted read-only:
+`ghcr.io/mosaic-software-spa/lattice-ircd:<version>` and `:latest`. The runtime
+is `scratch`: it contains only statically linked musl binaries (server, cert
+tool, and OpenSSL 4.1.1 for ML-DSA credentials), the example configuration, and
+the licenses. There is no shell, package manager, libc, dynamic loader, or
+writable `/tmp`, and the image runs as UID/GID 999. The CA private key is never
+included. Configuration and certificates are mounted read-only:
 
 ```bash
 docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
@@ -196,7 +198,10 @@ docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
 The container starts only when `ircd.toml` exists and validates; generate all
 credentials on the CA host with `lattice-ircd-cert`, then mount only the server
 certificate, server key, and `ca.pem`. The example configuration is available
-inside the image at `/etc/lattice-ircd/ircd.toml.example`.
+inside the image at `/etc/lattice-ircd/ircd.toml.example`. To issue credentials
+with the bundled tool, override the entrypoint and mount a writable CA
+directory, for example
+`--entrypoint /usr/local/bin/lattice-ircd-cert ... init-ca --dir /ca --name ...`.
 
 ## Repository layout
 
