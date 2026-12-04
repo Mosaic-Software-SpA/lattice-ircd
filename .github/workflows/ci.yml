@@ -37,7 +37,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ runner.temp }}/openssl
-          key: openssl-4.1.1-static-${{ runner.os }}-${{ runner.arch }}
+          key: openssl-4.1.1-static-v2-${{ runner.os }}-${{ runner.arch }}
 
       - name: Build OpenSSL 4.1.1
         if: steps.openssl-cache.outputs.cache-hit != 'true'
@@ -49,12 +49,15 @@ jobs:
             no-shared no-docs no-tests
           make -j"$(nproc)"
           make install_sw
+          install -Dm644 apps/openssl.cnf "$RUNNER_TEMP/openssl/ssl/openssl.cnf"
 
       - name: Put OpenSSL 4 on PATH and verify ML-DSA
         run: |
           echo "$RUNNER_TEMP/openssl/bin" >> "$GITHUB_PATH"
           echo "LD_LIBRARY_PATH=$RUNNER_TEMP/openssl/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          echo "OPENSSL_CONF=$RUNNER_TEMP/openssl/ssl/openssl.cnf" >> "$GITHUB_ENV"
           export LD_LIBRARY_PATH="$RUNNER_TEMP/openssl/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export OPENSSL_CONF="$RUNNER_TEMP/openssl/ssl/openssl.cnf"
           "$RUNNER_TEMP/openssl/bin/openssl" list -signature-algorithms | grep -q ML-DSA-65
 
       # The gauntlet runs in the same order as CONTRIBUTING.md; each step must exit 0.
