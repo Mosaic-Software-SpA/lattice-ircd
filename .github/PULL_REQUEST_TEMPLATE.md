@@ -4,7 +4,7 @@
 
 ## Security review
 
-- [ ] No security invariant in `AGENTS.md` is weakened; any change is covered by an ADR.
+- [ ] No security invariant in `CONTRIBUTING.md` is weakened; any change is covered by an ADR.
 - [ ] Untrusted input remains bounded before allocation.
 - [ ] Failure modes are fail-closed; no control silently disables on error.
 - [ ] No credentials, message bodies, or private keys are logged or committed.

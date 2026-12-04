@@ -52,7 +52,7 @@ jobs:
           echo "$RUNNER_TEMP/openssl/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/openssl/bin/openssl" list -signature-algorithms | grep -q ML-DSA-65
 
-      # The gauntlet runs in the same order as AGENTS.md; each step must exit 0.
+      # The gauntlet runs in the same order as CONTRIBUTING.md; each step must exit 0.
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo nextest run --all-features
