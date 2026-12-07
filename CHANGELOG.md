@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-06
+
+### Fixed
+
+- Release automation now uploads assets to a draft GitHub Release and publishes
+  the release only after verifying that both architecture payloads and the
+  source tarball are attached. GitHub immutable releases reject assets added
+  after publication, so the previous create-then-upload sequence failed.
+- The source tarball is generated from the release tag instead of the
+  checked-out branch, so a manually dispatched release still ships the exact
+  tagged source.
+
 ## [0.1.2] - 2026-12-04
 
 ### Added

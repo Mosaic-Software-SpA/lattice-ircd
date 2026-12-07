@@ -43,7 +43,7 @@ tarball locally, point `source` at `lattice-ircd-$pkgver.tar.gz`, and run
 `updpkgsums`:
 
 ```sh
-scripts/make-release-tarball.sh 0.1.2 dist
+scripts/make-release-tarball.sh 0.1.3 dist
 cd packaging/aur/lattice-ircd
 # edit source=("lattice-ircd-$pkgver.tar.gz" ...)
 updpkgsums
@@ -56,10 +56,10 @@ On a machine whose Rust comes from rustup rather than the Arch packages, use
 
 1. Generate the release tarball and publish it at a stable URL:
    ```bash
-   scripts/make-release-tarball.sh 0.1.2 dist
+   scripts/make-release-tarball.sh 0.1.3 dist
    ```
 2. Point `source` at that URL and update `sha256sums`.
-   `sha256sum dist/lattice-ircd-0.1.2.tar.gz` prints the deterministic hash.
+   `sha256sum dist/lattice-ircd-0.1.3.tar.gz` prints the deterministic hash.
 3. Regenerate metadata and validate:
    ```bash
    makepkg --printsrcinfo > .SRCINFO

@@ -80,19 +80,31 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
-            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            is_draft=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --json isDraft -q .isDraft)
+            if [ "$is_draft" != "true" ]; then
+              echo "::error::release $RELEASE_TAG is already published; immutable releases reject new assets"
+              exit 1
+            fi
+          else
+            # Upload into a draft: immutable releases reject asset uploads once
+            # published, so the publish job flips the release only after every
+            # payload and the source tarball are present.
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft \
               --title "Lattice $VERSION" \
-              --notes "Prebuilt x86_64 and aarch64 payloads for the lattice-ircd-bin AUR package." || true
+              --notes "Prebuilt x86_64 and aarch64 payloads for the lattice-ircd-bin AUR package."
+          fi
           gh release upload "$RELEASE_TAG" "/tmp/$PAYLOAD.tar.gz" \
             --repo "$GITHUB_REPOSITORY" --clobber
 
       - name: Attach the source tarball to the GitHub Release
-        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          scripts/make-release-tarball.sh "$VERSION" /tmp/source-dist
+          # Archive the tag, not the checked-out commit, so a dispatch from main
+          # still ships the exact tagged source.
+          scripts/make-release-tarball.sh "$VERSION" /tmp/source-dist "$RELEASE_TAG"
           sha256sum "/tmp/source-dist/lattice-ircd-$VERSION.tar.gz" \
             | tee -a "$GITHUB_STEP_SUMMARY"
           gh release upload "$RELEASE_TAG" \
@@ -198,10 +210,18 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
-            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            is_draft=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --json isDraft -q .isDraft)
+            if [ "$is_draft" != "true" ]; then
+              echo "::error::release $RELEASE_TAG is already published; immutable releases reject new assets"
+              exit 1
+            fi
+          else
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft \
               --title "Lattice $VERSION" \
-              --notes "Prebuilt x86_64 and aarch64 payloads for the lattice-ircd-bin AUR package." || true
+              --notes "Prebuilt x86_64 and aarch64 payloads for the lattice-ircd-bin AUR package."
+          fi
           gh release upload "$RELEASE_TAG" "/tmp/$PAYLOAD.tar.gz" \
             --repo "$GITHUB_REPOSITORY" --clobber
 
@@ -211,3 +231,47 @@ jobs:
           name: lattice-ircd-aarch64
           path: /tmp/${{ env.PAYLOAD }}.tar.gz
           if-no-files-found: error
+
+  publish:
+    name: publish the GitHub Release
+    needs: [build, build-aarch64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Publish the draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          test -n "$version"
+          release_tag="v$version"
+          if test "$GITHUB_REF_TYPE" = "tag"; then
+            test "$GITHUB_REF_NAME" = "$release_tag"
+            release_tag="$GITHUB_REF_NAME"
+          else
+            git rev-parse --verify "refs/tags/$release_tag" >/dev/null
+          fi
+          # Publishing an immutable release is a one-way door: verify every
+          # asset first so a missing upload never ships as a broken release.
+          for asset in \
+            "lattice-ircd-$version-x86_64.tar.gz" \
+            "lattice-ircd-$version-aarch64.tar.gz" \
+            "lattice-ircd-$version.tar.gz"; do
+            if ! gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" \
+                --json assets -q '.assets[].name' | grep -qx "$asset"; then
+              echo "::error::release $release_tag is missing $asset"
+              exit 1
+            fi
+          done
+          is_draft=$(gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" \
+            --json isDraft -q .isDraft)
+          if [ "$is_draft" = "true" ]; then
+            gh release edit "$release_tag" --repo "$GITHUB_REPOSITORY" \
+              --draft=false --latest
+          else
+            echo "release $release_tag is already published"
+          fi

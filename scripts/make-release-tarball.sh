@@ -1,10 +1,10 @@
 #!/bin/sh
 # Create a deterministic source tarball for a release.
 #
-# Usage: scripts/make-release-tarball.sh [VERSION] [OUTPUT_DIR]
-# Defaults: the workspace version from Cargo.toml, and dist/
+# Usage: scripts/make-release-tarball.sh [VERSION] [OUTPUT_DIR] [GIT_REF]
+# Defaults: the workspace version from Cargo.toml, dist/, and HEAD
 #
-# The archive is built from git HEAD, honors .gitattributes export-ignore
+# The archive is built from GIT_REF, honors .gitattributes export-ignore
 # (packaging/aur is excluded), sorts entries, fixes ownership and mtime, and
 # disables the gzip timestamp, so the checksum is reproducible.
 set -eu
@@ -23,12 +23,13 @@ if [ -z "$VERSION" ]; then
     exit 1
 fi
 OUTPUT_DIR=${2:-dist}
+GIT_REF=${3:-HEAD}
 ROOT="lattice-ircd-$VERSION"
 
 STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT INT TERM
 mkdir -p "$STAGE/$ROOT"
-git archive --format=tar HEAD | tar -x -C "$STAGE/$ROOT"
+git archive --format=tar "$GIT_REF" | tar -x -C "$STAGE/$ROOT"
 
 # git archive stores 644/755, but extraction can apply the caller's umask.
 # Normalize so the same commit always produces the same modes.

@@ -1,6 +1,6 @@
 COMMENT =	post-quantum IRC server with mandatory ML-DSA mTLS
 
-V =		0.1.2
+V =		0.1.3
 DISTNAME =	lattice-ircd-${V}
 SITES =		https://github.com/Mosaic-Software-SpA/lattice-ircd/releases/download/v${V}/
 
