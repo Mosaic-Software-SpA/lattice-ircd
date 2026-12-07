@@ -4,6 +4,54 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-04
+
+### Added
+
+- Native OpenBSD 8.0/amd64 and FreeBSD 15.1/amd64 support. Both platforms were
+  verified with release builds, all 166 tests (including real PQ TLS), ML-DSA
+  credential issuance, a live `X25519MLKEM768` mutual-TLS session, revocation,
+  and graceful shutdown.
+- OpenBSD and FreeBSD rc.d service definitions under `packaging/`, with install
+  guidance for the account, configuration, certificate, and syslog layouts.
+- BSD compatibility CI jobs: OpenBSD 8.0 with the packaged Rust toolchain and
+  FreeBSD 15.1 with the pinned Rust 1.100.0 toolchain.
+- An opt-in `openbsd-exact` CI job that consumes a prebuilt Rust 1.100.0
+  toolchain release asset (configured by repository variables) and builds and
+  tests the workspace without `--ignore-rust-version`.
+- A copy-ready OpenBSD ports skeleton under
+  `packaging/openbsd-ports/net/lattice-ircd/`: a `devel/cargo` recipe, the
+  `lattice_ircd` rc.d service, the `_lattice_ircd` account, and the ML-DSA
+  `security/openssl/3.5` runtime dependency. It is not submitted and gains its
+  `distinfo` at release time.
+- A FreeBSD rc.d smoke test in the BSD workflow that checks the script with
+  `sh -n`, toggles `ircd_enable` through `sysrc`, asserts `service ircd rcvar`,
+  and confirms `service ircd status` reports the stopped daemon.
+- `docs/adr/0004-bsd-platform-support.md`, covering the supported BSD matrix,
+  the `aws-lc-rs`/OpenSSL requirements, and the OpenBSD toolchain gap.
+- `docs/bsd-rust-1.100.md`, the verified OpenBSD 8.0 recipe for building the
+  pinned Rust 1.100.0 toolchain from source with the OpenBSD 1.99.0 bootstrap;
+  the workspace then built and passed all 166 tests without
+  `--ignore-rust-version`.
+
+### Changed
+
+- OpenBSD ships ML-DSA OpenSSL as `/usr/local/bin/eopenssl35`; the documentation
+  now describes the `openssl` shim required by `ircd-cert` and the PQ fixtures.
+- The README and contribution guide document the BSD build and test paths.
+
+### Fixed
+
+- Service logs no longer contain ANSI escape sequences when stdout or stderr is
+  not a terminal, so OpenBSD/FreeBSD syslog and systemd journals stay readable.
+
+### Notes
+
+- OpenBSD 8.0 packages Rust 1.98.1 and the ports tree carries 1.99.1. The
+  exact 1.100.0 toolchain was built from source on OpenBSD 8.0 and verified;
+  the fast OpenBSD CI job still uses the packaged toolchain with
+  `--ignore-rust-version`. FreeBSD uses the exact 1.100.0 release.
+
 ## [0.1.1] - 2026-12-04
 
 ### Added

@@ -1,0 +1,143 @@
+name: bsd
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bsd-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Turn a missing ML-DSA implementation into a failure: PQ coverage is required.
+  IRCD_REQUIRE_PQ_TESTS: "1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  openbsd:
+    name: openbsd-8.0 (packaged Rust 1.98.1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: vmactions/openbsd-vm@f1ca8bc8ecc5b6ef7218e5b914836e067e1546d3 # v1.4.9
+        with:
+          release: "8.0"
+          arch: "x86_64"
+          copyback: false
+          prepare: |
+            pkg_add -I rust rust-clippy rust-rustfmt cmake gmake xz
+            pkg_add -I openssl
+            # OpenBSD packages OpenSSL as eopenssl35 so it does not shadow
+            # the base LibreSSL. ircd-cert and the PQ fixtures call `openssl`.
+            ln -sf /usr/local/bin/eopenssl35 /usr/local/bin/openssl
+          run: |
+            export IRCD_REQUIRE_PQ_TESTS=1
+            export PATH="/usr/local/bin:$PATH"
+            # OpenBSD 8.0 ships Rust 1.98.1; see ADR 0004. The exact 1.100.0
+            # pin is exercised by the FreeBSD job and the Linux gauntlet.
+            cargo fmt --all -- --check
+            cargo clippy --all-targets --all-features --locked --ignore-rust-version -- -D warnings
+            cargo test --workspace --locked --ignore-rust-version
+            cargo test --doc --workspace --locked --ignore-rust-version
+            cargo build --release --workspace --locked --ignore-rust-version
+
+  openbsd-exact:
+    name: openbsd-8.0 (prebuilt Rust 1.100.0)
+    # Opt-in: set both repository variables after publishing the toolchain
+    # asset. Without them this job is skipped and the packaged-Rust job above
+    # remains the fast compatibility path.
+    if: vars.OPENBSD_RUST_TOOLCHAIN_RELEASE != '' && vars.OPENBSD_RUST_TOOLCHAIN_SHA256 != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download and verify the prebuilt toolchain
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TOOLCHAIN_RELEASE: ${{ vars.OPENBSD_RUST_TOOLCHAIN_RELEASE }}
+          TOOLCHAIN_SHA256: ${{ vars.OPENBSD_RUST_TOOLCHAIN_SHA256 }}
+        run: |
+          mkdir -p openbsd-toolchain
+          gh release download "$TOOLCHAIN_RELEASE" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern 'rust-1.100.0-x86_64-unknown-openbsd.tar.gz' \
+            --dir openbsd-toolchain --clobber
+          echo "$TOOLCHAIN_SHA256  openbsd-toolchain/rust-1.100.0-x86_64-unknown-openbsd.tar.gz" \
+            | sha256sum -c -
+
+      - uses: vmactions/openbsd-vm@f1ca8bc8ecc5b6ef7218e5b914836e067e1546d3 # v1.4.9
+        with:
+          release: "8.0"
+          arch: "x86_64"
+          copyback: false
+          prepare: |
+            pkg_add -I openssl
+            ln -sf /usr/local/bin/eopenssl35 /usr/local/bin/openssl
+          run: |
+            tar -xzf openbsd-toolchain/rust-1.100.0-x86_64-unknown-openbsd.tar.gz -C "$HOME"
+            export PATH="$HOME/rust-1.100/bin:/usr/local/bin:$PATH"
+            export RUSTC="$HOME/rust-1.100/bin/rustc"
+            export IRCD_REQUIRE_PQ_TESTS=1
+            rustc --version
+            cargo --version
+            # Exact pin: no --ignore-rust-version.
+            cargo fmt --all -- --check
+            cargo clippy --all-targets --all-features --locked -- -D warnings
+            cargo test --workspace --locked
+            cargo test --doc --workspace --locked
+            cargo build --release --workspace --locked
+
+  freebsd:
+    name: freebsd-15.1 (Rust 1.100.0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
+        with:
+          release: "15.1"
+          arch: "x86_64"
+          copyback: false
+          prepare: |
+            fetch -q -o /tmp/rustup-init \
+              https://static.rust-lang.org/rustup/dist/x86_64-unknown-freebsd/rustup-init
+            chmod +x /tmp/rustup-init
+          run: |
+            export RUSTUP_HOME="$HOME/.rustup"
+            export CARGO_HOME="$HOME/.cargo"
+            export IRCD_REQUIRE_PQ_TESTS=1
+            /tmp/rustup-init -y --no-modify-path --default-toolchain 1.100.0 \
+              --profile minimal --component rustfmt --component clippy \
+              --component llvm-tools-preview
+            export PATH="$CARGO_HOME/bin:$PATH"
+            # FreeBSD 15.1 base OpenSSL 3.5 provides ML-DSA for ircd-cert and
+            # the PQ fixtures, so no extra OpenSSL package is required.
+            cargo fmt --all -- --check
+            cargo clippy --all-targets --all-features --locked -- -D warnings
+            cargo test --workspace --locked
+            cargo test --doc --workspace --locked
+            cargo build --release --workspace --locked
+
+            # rc.d smoke test: the script must parse under /bin/sh, sysrc
+            # must toggle the enable flag, and rc.subr must agree that the
+            # daemon is stopped.
+            install -d /usr/local/etc/rc.d
+            install -m 755 packaging/freebsd/ircd /usr/local/etc/rc.d/ircd
+            sh -n /usr/local/etc/rc.d/ircd
+            sysrc ircd_enable=YES
+            test "$(sysrc -n ircd_enable)" = "YES"
+            service ircd rcvar | grep -q 'ircd_enable="YES"'
+            service ircd describe | grep -q 'Post-quantum IRC server'
+            if service ircd status; then
+              echo "ircd reported running before it was started" >&2
+              exit 1
+            fi
+            sysrc ircd_enable=NO
+            test "$(sysrc -n ircd_enable)" = "NO"

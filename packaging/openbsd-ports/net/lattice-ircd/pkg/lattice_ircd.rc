@@ -1,0 +1,29 @@
+#!/bin/ksh
+
+daemon="${TRUEPREFIX}/bin/lattice-ircd"
+config="${SYSCONFDIR}/lattice-ircd/ircd.toml"
+daemon_flags="--config ${config}"
+daemon_user="_lattice_ircd"
+daemon_logger="daemon.info"
+rc_bg=YES
+
+. /etc/rc.d/rc.subr
+
+rc_pre() {
+	if [ ! -r "${config}" ]; then
+		echo "lattice-ircd: ${config} is not readable" >&2
+		return 1
+	fi
+	return 0
+}
+
+# A signal cannot authenticate a configuration change. Use the operator-
+# authenticated REHASH command; SIGHUP is not implemented. rc.subr suppresses
+# the hook's stdout, so record the explanation in syslog.
+rc_reload() {
+	logger -t lattice-ircd -p daemon.notice \
+	    "reload requires the authenticated IRC REHASH command; SIGHUP is not supported"
+	return 3
+}
+
+rc_cmd "$1"

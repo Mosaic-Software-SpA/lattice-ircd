@@ -1,0 +1,15 @@
+@newgroup _lattice_ircd:906
+@newuser _lattice_ircd:906:_lattice_ircd::Lattice IRC daemon:/nonexistent:/sbin/nologin
+@rcscript ${RCDIR}/lattice_ircd
+@bin bin/lattice-ircd
+@bin bin/lattice-ircd-cert
+share/doc/lattice-ircd/
+share/doc/lattice-ircd/CHANGELOG.md
+share/doc/lattice-ircd/README.md
+share/doc/lattice-ircd/SECURITY.md
+share/examples/lattice-ircd/
+@sample ${SYSCONFDIR}/lattice-ircd/
+share/examples/lattice-ircd/ircd.toml
+@sample ${SYSCONFDIR}/lattice-ircd/ircd.toml
+share/examples/lattice-ircd/motd.txt
+@sample ${SYSCONFDIR}/lattice-ircd/motd.txt

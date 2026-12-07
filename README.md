@@ -39,9 +39,21 @@ Certificate material never appears in the repository. Keys are created `0600` by
 
 ## Requirements
 
-- Rust **1.100.0** (pinned by `rust-toolchain.toml`).
+- Supported platforms: Linux (x86_64, aarch64), **OpenBSD 8.0+** (amd64), and
+  **FreeBSD 15.1+** (amd64). See
+  [`docs/adr/0004-bsd-platform-support.md`](docs/adr/0004-bsd-platform-support.md).
+- Rust **1.100.0** (pinned by `rust-toolchain.toml`). FreeBSD 15.1 provides
+  that release through the official rustup distribution. OpenBSD 8.0 packages
+  Rust 1.98.1 and the OpenBSD ports tree currently carries 1.99.1, so OpenBSD
+  builds use `--ignore-rust-version` until the port reaches 1.100.0, or the
+  pinned toolchain is built from source. The exact 1.100.0 toolchain was built
+  and exercised natively on OpenBSD 8.0; see
+  [`docs/bsd-rust-1.100.md`](docs/bsd-rust-1.100.md).
 - OpenSSL **4.x** (or ≥ 3.5 with ML-DSA enabled) for `ircd-cert` and the PQ test
-  fixtures. The server itself links no OpenSSL.
+  fixtures. FreeBSD 15.1 base OpenSSL qualifies. On OpenBSD the package
+  installs the ML-DSA implementation as `/usr/local/bin/eopenssl35`; expose it
+  as `openssl` in `PATH` for the credential tool and tests. The server itself
+  links no OpenSSL.
 
 ## Quickstart
 
@@ -167,6 +179,10 @@ cargo build --release
 Tests that need ML-DSA certificates skip with an explicit message when the system
 OpenSSL predates ML-DSA. Set `IRCD_REQUIRE_PQ_TESTS=1` to turn that skip into a
 failure; the dedicated CI job does so on a toolchain that supports ML-DSA.
+The full 166-test suite and a live PQ mutual-TLS session were verified natively
+on OpenBSD 8.0/amd64 (packaged Rust 1.98.1 with `--ignore-rust-version`, and a
+source-built Rust 1.100.0 without it) and FreeBSD 15.1/amd64 (pinned Rust
+1.100.0); see ADR 0004 and [`docs/bsd-rust-1.100.md`](docs/bsd-rust-1.100.md).
 
 ## Reproducible builds
 
@@ -192,7 +208,7 @@ docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
   -p 6697:6697 \
   -v /etc/lattice-ircd/ircd.toml:/etc/lattice-ircd/ircd.toml:ro \
   -v /etc/lattice-ircd/certs:/etc/lattice-ircd/certs:ro \
-  ghcr.io/mosaic-software-spa/lattice-ircd:0.1.1
+  ghcr.io/mosaic-software-spa/lattice-ircd:0.1.2
 ```
 
 The container starts only when `ircd.toml` exists and validates. Generate all
@@ -231,8 +247,9 @@ scripts            operator helpers
 
 ## Deployment checklist
 
-- Install the hardened systemd unit or the SysV init script from `packaging/`;
-  see `packaging/README.md` for the account, file layout, and commands.
+- Install the hardened systemd unit, the SysV init script, or the OpenBSD or
+  FreeBSD rc.d unit from `packaging/`; see `packaging/README.md` for the
+  account, file layout, and commands.
 - Run as an unprivileged, dedicated user with no shell.
 - Keep `ca-key.pem` offline; the server needs only `ca.pem`, the server key, and
   the server certificate.

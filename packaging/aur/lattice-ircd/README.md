@@ -33,22 +33,33 @@ makepkg -f          # build only
 makepkg -si         # build and install (resolves dependencies)
 ```
 
-The current `source` entry is a local release tarball generated with
-`scripts/make-release-tarball.sh`, so the package builds from this checkout.
-The script excludes `packaging/aur` via `.gitattributes`, sorts archive
-entries, fixes ownership and mtimes, and disables the gzip timestamp, so the
-checksum is reproducible. On a machine whose Rust comes from rustup rather
-than the Arch packages, use `makepkg -f --nodeps` after installing the build
-tools.
+The committed `source` entry is the published release tarball
+(`lattice-ircd-0.1.1.tar.gz`) and its checksum. The tarball is generated
+deterministically by `scripts/make-release-tarball.sh`: it builds from the
+tagged commit, honors `.gitattributes` export-ignore (which excludes
+`packaging/aur`), sorts archive entries, fixes ownership and mtimes, and
+disables the gzip timestamp. To build an unreleased checkout, generate the
+tarball locally, point `source` at `lattice-ircd-$pkgver.tar.gz`, and run
+`updpkgsums`:
+
+```sh
+scripts/make-release-tarball.sh 0.1.2 dist
+cd packaging/aur/lattice-ircd
+# edit source=("lattice-ircd-$pkgver.tar.gz" ...)
+updpkgsums
+```
+
+On a machine whose Rust comes from rustup rather than the Arch packages, use
+`makepkg -f --nodeps` after installing the build tools.
 
 ## Before uploading to the AUR
 
 1. Generate the release tarball and publish it at a stable URL:
    ```bash
-   scripts/make-release-tarball.sh 0.1.0 dist
+   scripts/make-release-tarball.sh 0.1.2 dist
    ```
-2. Replace the local `source` entry with that URL and update `sha256sums`.
-   `sha256sum dist/lattice-ircd-0.1.0.tar.gz` prints the deterministic hash.
+2. Point `source` at that URL and update `sha256sums`.
+   `sha256sum dist/lattice-ircd-0.1.2.tar.gz` prints the deterministic hash.
 3. Regenerate metadata and validate:
    ```bash
    makepkg --printsrcinfo > .SRCINFO

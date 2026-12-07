@@ -1,0 +1,46 @@
+#!/bin/sh
+#
+# PROVIDE: ircd
+# REQUIRE: NETWORKING
+# BEFORE: LOGIN
+# KEYWORD: shutdown
+#
+# Source-install rc.d script. Distribution packages install the binary as
+# lattice-ircd and normally patch the paths below.
+
+. /etc/rc.subr
+
+name="ircd"
+rcvar="ircd_enable"
+desc="Post-quantum IRC server"
+
+pidfile="/var/run/${name}.pid"
+command="/usr/sbin/daemon"
+procname="/usr/local/bin/ircd"
+command_args="-f -s notice -T ${name} -p ${pidfile} -u ircd /usr/local/bin/ircd --config /usr/local/etc/ircd/ircd.toml"
+required_files="/usr/local/etc/ircd/ircd.toml"
+start_precmd="ircd_prestart"
+extra_commands="reload"
+reload_cmd="ircd_reload"
+
+ircd_prestart()
+{
+	if ! id -u ircd >/dev/null 2>&1; then
+		echo "ircd: user ircd does not exist" >&2
+		return 1
+	fi
+	return 0
+}
+
+# A signal cannot authenticate a configuration change. Use the operator-
+# authenticated REHASH command; SIGHUP is not implemented.
+ircd_reload()
+{
+	echo "ircd: use the authenticated IRC REHASH command to reload" >&2
+	return 3
+}
+
+load_rc_config $name
+: ${ircd_enable:="NO"}
+
+run_rc_command "$1"
