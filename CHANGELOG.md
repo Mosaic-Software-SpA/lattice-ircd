@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - 2026-12-06
+
+### Fixed
+
+- The `aur-bin` workflow builds the `lattice-ircd-bin` package from the
+  just-built local payload while the GitHub Release is still a draft. Draft
+  asset URLs are not publicly downloadable, so `updpkgsums` and `makepkg`
+  previously failed with HTTP 404.
+- The checked-in AUR recipes match the published 0.1.3 release: the
+  `lattice-ircd` source tarball checksum and the `lattice-ircd-bin` x86_64
+  payload checksum.
+
 ## [0.1.3] - 2026-12-06
 
 ### Fixed

@@ -34,7 +34,7 @@ makepkg -si         # build and install (resolves dependencies)
 ```
 
 The committed `source` entry is the published release tarball
-(`lattice-ircd-0.1.1.tar.gz`) and its checksum. The tarball is generated
+(`lattice-ircd-0.1.3.tar.gz`) and its checksum. The tarball is generated
 deterministically by `scripts/make-release-tarball.sh`: it builds from the
 tagged commit, honors `.gitattributes` export-ignore (which excludes
 `packaging/aur`), sorts archive entries, fixes ownership and mtimes, and

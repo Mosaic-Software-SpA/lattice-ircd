@@ -122,11 +122,20 @@ jobs:
           cd /tmp/aur-bin
           sed -i "s|^pkgver=.*|pkgver=$VERSION|" PKGBUILD
           sed -i "s|^_github_repo=.*|_github_repo=$GITHUB_REPOSITORY|" PKGBUILD
+          # The release is still a draft here, so its asset URL is not publicly
+          # downloadable. Build from the local payload, whose bytes are exactly
+          # what was uploaded, and restore the public URL before generating the
+          # AUR metadata.
+          cp "/tmp/$PAYLOAD.tar.gz" .
+          # shellcheck disable=SC2016
+          sed -i 's|^source=("lattice-ircd-\$pkgver-\$CARCH.tar.gz::https://github.com/\$_github_repo/releases/download/v\$pkgver/lattice-ircd-\$pkgver-\$CARCH.tar.gz"|source=("lattice-ircd-$pkgver-$CARCH.tar.gz"|' PKGBUILD
           useradd -m builder
           chown -R builder:builder /tmp/aur-bin
           runuser -u builder -- env HOME=/home/builder updpkgsums
-          runuser -u builder -- env HOME=/home/builder sh -c 'makepkg --printsrcinfo > .SRCINFO'
           runuser -u builder -- env HOME=/home/builder makepkg -f --nodeps
+          # shellcheck disable=SC2016
+          runuser -u builder -- sed -i 's|^source=("lattice-ircd-\$pkgver-\$CARCH.tar.gz"|source=("lattice-ircd-$pkgver-$CARCH.tar.gz::https://github.com/$_github_repo/releases/download/v$pkgver/lattice-ircd-$pkgver-$CARCH.tar.gz"|' PKGBUILD
+          runuser -u builder -- env HOME=/home/builder sh -c 'makepkg --printsrcinfo > .SRCINFO'
           for package in ./*.pkg.tar.zst; do
             bsdtar -tf "$package" >/dev/null
             namcap "$package" || true
