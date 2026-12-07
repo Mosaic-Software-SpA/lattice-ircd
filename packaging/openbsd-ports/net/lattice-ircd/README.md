@@ -1,7 +1,7 @@
 # OpenBSD ports skeleton — `net/lattice-ircd`
 
 This is a copy-ready skeleton for the OpenBSD ports tree. It is **not
-submitted**, and it intentionally has no `distinfo`: the 0.1.2 release asset it
+submitted**, and it intentionally has no `distinfo`: the 0.1.3 release asset it
 points at has not been published yet. `make makesum` fills that in on release
 day.
 
@@ -36,11 +36,11 @@ The release tarball is produced deterministically by
 `scripts/make-release-tarball.sh` and attached to the GitHub release by the
 `aur-bin` workflow on a `v*` tag.
 
-1. Tag `v0.1.2` and publish `lattice-ircd-0.1.2.tar.gz` (the `aur-bin` workflow
+1. Tag `v0.1.3` and publish `lattice-ircd-0.1.3.tar.gz` (the `aur-bin` workflow
    does this). Alternatively run:
 
    ```sh
-   scripts/make-release-tarball.sh 0.1.2 dist
+   scripts/make-release-tarball.sh 0.1.3 dist
    ```
 
 2. Copy the skeleton into a ports tree checkout:
