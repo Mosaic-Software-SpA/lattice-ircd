@@ -45,9 +45,11 @@ updpkgsums
 makepkg -f
 ```
 
-`sha256sums` for the payload is intentionally `SKIP` in the committed recipe;
-the workflow or `updpkgsums` replaces it. The unit and sysusers checksums are
-already set.
+The committed payload checksum matches the current published release
+(`0.1.1`). The `aur-bin` workflow rewrites `pkgver` and refreshes all
+checksums with `updpkgsums` in a scratch copy before building, so a release
+does not modify the recipe in this tree. The unit and sysusers checksums are
+stable.
 
 ## AUR notes
 

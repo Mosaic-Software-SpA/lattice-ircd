@@ -11,6 +11,45 @@
    the post-quantum test fixtures call the system `openssl`.
 4. Build: `cargo build --all-features`.
 
+## BSD hosts
+
+The workspace is verified on OpenBSD 8.0/amd64 and FreeBSD 15.1/amd64; see
+[`docs/adr/0004-bsd-platform-support.md`](docs/adr/0004-bsd-platform-support.md).
+
+On FreeBSD 15.1, install the pinned toolchain with the official rustup FreeBSD
+distribution and use base OpenSSL 3.5 (it has ML-DSA):
+
+```sh
+fetch -o /tmp/rustup-init https://static.rust-lang.org/rustup/dist/x86_64-unknown-freebsd/rustup-init
+chmod +x /tmp/rustup-init
+RUSTUP_HOME="$HOME/.rustup" CARGO_HOME="$HOME/.cargo" \
+  /tmp/rustup-init -y --no-modify-path --default-toolchain 1.100.0 \
+  --profile minimal --component rustfmt --component clippy \
+  --component llvm-tools-preview
+```
+
+On OpenBSD 8.0, install the packaged tools and expose the ML-DSA OpenSSL
+binary under the `openssl` name used by `ircd-cert` and the test fixtures:
+
+```sh
+pkg_add rust rust-clippy rust-rustfmt openssl cmake gmake xz
+mkdir -p "$HOME/bin"
+ln -s /usr/local/bin/eopenssl35 "$HOME/bin/openssl"
+export PATH="$HOME/bin:/usr/local/bin:$PATH"
+```
+
+OpenBSD 8.0 packages Rust 1.98.1 (the ports tree currently carries 1.99.1),
+so add `--ignore-rust-version` to cargo commands until the port reaches the
+pinned 1.100.0. The server itself does not link OpenSSL; the shim is only for
+`ircd-cert` and the PQ tests. When `cargo-nextest`/`cargo-llvm-cov` are not
+installed on a BSD host, `cargo test --workspace --locked` is the documented
+fallback for the test steps.
+
+To use the exact 1.100.0 pin on OpenBSD, build the toolchain from source with
+the OpenBSD 1.99.0 bootstrap; the verified recipe is in
+[`docs/bsd-rust-1.100.md`](docs/bsd-rust-1.100.md). With that toolchain first
+in `PATH`, omit `--ignore-rust-version`.
+
 ## Workflow
 
 - One concern per change. Security-relevant behaviour changes need a test that

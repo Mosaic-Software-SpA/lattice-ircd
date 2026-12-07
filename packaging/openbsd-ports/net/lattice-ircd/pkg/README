@@ -1,0 +1,60 @@
+Lattice IRC server
+==================
+
+The package installs:
+
+  ${TRUEPREFIX}/bin/lattice-ircd       IRC server
+  ${TRUEPREFIX}/bin/lattice-ircd-cert  CA/credential and Argon2id tool
+  /etc/rc.d/lattice_ircd               rc.d service
+  ${TRUEPREFIX}/share/examples/lattice-ircd/ircd.toml
+
+The package creates the _lattice_ircd user and group.  The server runs
+unprivileged and writes no files.
+
+Configuration
+-------------
+A sample configuration is installed as
+${SYSCONFDIR}/lattice-ircd/ircd.toml.  Edit [server], the [admin] block,
+and the certificate paths before starting.  Unknown keys are rejected at
+load time.
+
+Certificates
+------------
+The server requires a server certificate, its private key, and the CA
+certificate used to verify clients.  Issue them on the CA host with
+lattice-ircd-cert, then copy only the server material here; keep the CA
+private key offline.
+
+  install -d -o root -g _lattice_ircd -m 0750 \
+      ${SYSCONFDIR}/lattice-ircd/certs
+
+The server key should be root:_lattice_ircd 0640; the certificates can
+be 0644.
+
+lattice-ircd-cert calls `openssl` and needs an OpenSSL with ML-DSA.
+security/openssl/3.5 installs that binary as
+${TRUEPREFIX}/bin/eopenssl35 instead of shadowing base LibreSSL.  Put a
+link named openssl earlier in PATH when using the tool:
+
+  mkdir -p /root/bin
+  ln -sf ${TRUEPREFIX}/bin/eopenssl35 /root/bin/openssl
+  PATH=/root/bin:$PATH lattice-ircd-cert show --cert ...
+
+The server itself does not use OpenSSL.
+
+Starting
+--------
+  rcctl enable lattice_ircd
+  rcctl start lattice_ircd
+  rcctl check lattice_ircd
+
+Reload configuration and the revocation list only through an
+authenticated IRC REHASH from an operator session.  A signal cannot
+authenticate a trust-store change, so `rcctl reload lattice_ircd` logs
+that fact and fails.
+
+Policy
+------
+TLS 1.3 only, X25519MLKEM768 as the only key-exchange group, and
+mandatory ML-DSA-65 client certificates.  There is no anonymous or
+classical TLS mode to enable.
