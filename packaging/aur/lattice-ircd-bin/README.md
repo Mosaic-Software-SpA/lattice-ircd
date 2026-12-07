@@ -46,7 +46,7 @@ makepkg -f
 ```
 
 The committed payload checksum matches the current published release
-(`0.1.1`). The `aur-bin` workflow rewrites `pkgver` and refreshes all
+(`0.1.3`). The `aur-bin` workflow rewrites `pkgver` and refreshes all
 checksums with `updpkgsums` in a scratch copy before building, so a release
 does not modify the recipe in this tree. The unit and sysusers checksums are
 stable.
