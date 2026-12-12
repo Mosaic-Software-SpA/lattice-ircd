@@ -63,9 +63,50 @@ The units run `ircd` as an unprivileged `ircd` user and assume this layout:
 | `/run/ircd/ircd.pid` | SysV init pid file (created at start) |
 | `/var/run/ircd.pid` | FreeBSD rc.d pid file (created by daemon(8)) |
 
-The CA **private** key belongs offline, never in the server configuration
-directory. Issue client credentials on the CA host and copy only the server
-certificate, server key, and CA certificate to the server.
+The CA **private** key belongs to the isolated registration signer, never in
+the IRC server's configuration directory and never readable by the IRC or web
+users. Issue client credentials with the signer (or on a dedicated CA host) and
+copy only the server certificate, server key, and CA certificate to the IRC
+server. A same-host deployment is supported by the signer/web split; see
+[`docs/registration.md`](../docs/registration.md) for the separate-host option.
+
+## Registration and client units
+
+The optional registration split adds these source-install units:
+
+| Path | Purpose |
+| --- | --- |
+| `/usr/local/bin/lattice-signer` | isolated CA signer (no network) |
+| `/usr/local/bin/lattice-registrar` | loopback web API |
+| `/usr/local/bin/lattice-client` | user bridge and renewal client |
+| `/etc/lattice-registrar/signer.toml` | signer configuration |
+| `/etc/lattice-registrar/web.toml` | web configuration |
+| `/var/db/lattice-signer/` | signer database |
+| `/var/db/lattice-registrar/` | rate-limit database |
+| `/var/run/lattice-registrar/` | setgid socket directory (`2750`, signer owns, web group can connect) |
+| `/etc/lattice-registrar/rate-salt` | random 32-byte salt, mode `0600` |
+| `/var/www/lattice-registrar/` | built UI, read-only to the web user |
+
+The service users are `lattice-signer`/`lattice-registrar` on Linux and
+`_lattice_signer`/`_lattice_registrar` on OpenBSD. The signer unit has
+`PrivateNetwork=true` and only `AF_UNIX`; the web unit binds loopback and
+terminates public TLS in relayd/nginx/Caddy. Install
+`packaging/tmpfiles/lattice-registrar.conf` for the shared socket directory.
+
+```bash
+# Linux
+install -m 0644 packaging/systemd/lattice-signer.service /etc/systemd/system/
+install -m 0644 packaging/systemd/lattice-registrar.service /etc/systemd/system/
+install -m 0644 packaging/tmpfiles/lattice-registrar.conf /etc/tmpfiles.d/
+systemctl daemon-reload
+systemctl enable --now lattice-signer lattice-registrar
+
+# OpenBSD
+install -m 0755 packaging/openbsd/lattice_signer /etc/rc.d/lattice_signer
+install -m 0755 packaging/openbsd/lattice_registrar /etc/rc.d/lattice_registrar
+rcctl enable lattice_signer lattice_registrar
+rcctl start lattice_signer lattice_registrar
+```
 
 ## Create the account and layout
 

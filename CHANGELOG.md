@@ -4,6 +4,52 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-07
+
+### Added
+
+- Public certificate registration: a WASM browser form generates an ML-DSA-65
+  keypair locally, solves a SHA-256 proof of work, and proves possession of the
+  key. The private key never reaches the server.
+- `lattice-registrar` and `lattice-signer`: a loopback-only web service with no
+  CA key, talking to a networkless signer over a Unix socket. The signer owns
+  the CA, account database, one-time challenges, a global daily cap, and renewal
+  intervals.
+- `lattice-client`: a loopback plaintext-to-PQ-mTLS bridge with automatic
+  certificate renewal, CA pinning, atomic certificate replacement, key
+  permission checks, and a hard refusal of non-loopback listeners.
+- `ircd-tls`: shared TLS 1.3 / `X25519MLKEM768` / ML-DSA policy used by the
+  server and the bridge.
+- `ircd-cert sign-public-key`: issue a client certificate for an externally
+  generated ML-DSA-65 public key without creating a private key.
+- Registration API under `/register`: `/api/challenge`, `/api/register`, `/api/renew/challenge`,
+  `/api/renew`, `/api/config`, and `/healthz`, with strict JSON, body caps,
+  salted per-IP/per-subnet/global limits, a terms version, and no-store API
+  responses.
+- OpenBSD rc.d, systemd, and SysV init units for the signer and registrar,
+  plus a tmpfiles.d entry for the shared socket directory.
+- `docs/registration.md` and ADR 0005 covering browser key generation, CA
+  custody, bot resistance, privacy, deployment, and separate-signing-host
+  guidance.
+- CI: wasm-target clippy, `wasm-pack` build, and a Node/OpenSSL smoke test for
+  browser keygen, signing, SPKI export, and proof of work.
+
+### Changed
+
+- The manual loopback bridge is now the documented fallback; `lattice-client`
+  is the recommended client for long-lived sessions.
+- The registration signer calls the `ircd-cert` library directly instead of
+  resolving a tool from `PATH`.
+- The workspace is now 0.2.0; path-dependency versions are synchronized.
+
+### Security
+
+- The web process holds no CA key and binds loopback only; the signer has no
+  network listener. The signer re-validates every proof and account rule.
+- IP addresses are stored only as salted hashes for rate limiting.
+- The client pins the CA across renewals and refuses unsolicited CA rotation.
+- The web socket directory is group read/execute, not group write.
+
 ## [0.1.4] - 2026-12-06
 
 ### Fixed

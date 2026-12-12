@@ -1,0 +1,221 @@
+//! Fixed-window rate limiting keyed by salted IP and subnet hashes.
+//!
+//! Raw IP addresses are never stored. Each key is a SHA-256 hash of a random
+//! salt, a purpose tag, and the address or masked network.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OptionalExtension, params};
+use sha2::{Digest, Sha256};
+
+use crate::db::ensure_private_directory;
+
+/// One fixed-window counter.
+#[derive(Debug, Clone)]
+pub struct LimitKey {
+    /// Hashed key name.
+    pub name: String,
+    /// Maximum events in the window.
+    pub limit: i64,
+    /// Window length in seconds.
+    pub window_seconds: i64,
+}
+
+/// Salted rate-limit store.
+#[derive(Debug, Clone)]
+pub struct RateLimiter {
+    path: PathBuf,
+    salt: Vec<u8>,
+}
+
+impl RateLimiter {
+    /// Open the rate-limit database.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the directory or database cannot be created.
+    pub fn open(path: &Path, salt: Vec<u8>) -> Result<Self> {
+        if salt.len() < 32 {
+            bail!("the rate-limit salt must contain at least 32 bytes");
+        }
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            ensure_private_directory(parent)?;
+        }
+        let limiter = Self {
+            path: path.to_path_buf(),
+            salt,
+        };
+        let connection = limiter.connect()?;
+        connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS limits (\
+                     key TEXT NOT NULL,\
+                     window_start INTEGER NOT NULL,\
+                     count INTEGER NOT NULL,\
+                     PRIMARY KEY (key, window_start)\
+                 );\
+                 CREATE INDEX IF NOT EXISTS limits_window ON limits(window_start);",
+            )
+            .context("cannot initialize the rate-limit database")?;
+        Ok(limiter)
+    }
+
+    fn connect(&self) -> Result<Connection> {
+        let connection = Connection::open(&self.path)
+            .with_context(|| format!("cannot open {}", self.path.display()))?;
+        connection
+            .busy_timeout(Duration::from_secs(5))
+            .context("cannot configure the rate-limit timeout")?;
+        connection
+            .execute_batch("PRAGMA journal_mode = WAL;")
+            .context("cannot configure the rate-limit database")?;
+        Ok(connection)
+    }
+
+    /// Hash an address for storage.
+    #[must_use]
+    pub fn hash_ip(&self, tag: &str, address: IpAddr) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(&self.salt);
+        hasher.update(tag.as_bytes());
+        hasher.update([0]);
+        match address {
+            IpAddr::V4(address) => hasher.update(address.octets()),
+            IpAddr::V6(address) => hasher.update(address.octets()),
+        }
+        hex::encode(hasher.finalize())
+    }
+
+    /// Hash the /24 (IPv4) or /64 (IPv6) network containing `address`.
+    #[must_use]
+    pub fn hash_subnet(&self, tag: &str, address: IpAddr) -> String {
+        self.hash_ip(tag, subnet(address))
+    }
+
+    /// Count one event against every key.
+    ///
+    /// Returns `false` when any key is already at its limit. Counters are
+    /// incremented even for rejected attempts so retries cannot evade limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the database cannot be updated.
+    pub fn allow(&self, keys: &[LimitKey], now: i64) -> Result<bool> {
+        let mut connection = self.connect()?;
+        let transaction = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .context("cannot begin a rate-limit transaction")?;
+        transaction
+            .execute(
+                "DELETE FROM limits WHERE window_start < ?1",
+                params![now - 172_800],
+            )
+            .context("cannot expire rate-limit rows")?;
+        let mut allowed = true;
+        for key in keys {
+            if key.window_seconds <= 0 || key.limit <= 0 {
+                bail!("rate-limit key is invalid");
+            }
+            let window_start = now - now.rem_euclid(key.window_seconds);
+            let count: i64 = transaction
+                .query_row(
+                    "SELECT count FROM limits WHERE key = ?1 AND window_start = ?2",
+                    params![key.name, window_start],
+                    |row| row.get(0),
+                )
+                .optional()
+                .context("cannot read the rate-limit counter")?
+                .unwrap_or(0);
+            if count >= key.limit {
+                allowed = false;
+            }
+            transaction
+                .execute(
+                    "INSERT INTO limits (key, window_start, count) VALUES (?1, ?2, 1) \
+                     ON CONFLICT(key, window_start) DO UPDATE SET count = count + 1",
+                    params![key.name, window_start],
+                )
+                .context("cannot update the rate-limit counter")?;
+        }
+        transaction
+            .commit()
+            .context("cannot commit the rate-limit transaction")?;
+        Ok(allowed)
+    }
+}
+
+/// Mask an address to a /24 or /64 network.
+#[must_use]
+pub fn subnet(address: IpAddr) -> IpAddr {
+    match address {
+        IpAddr::V4(address) => {
+            let octets = address.octets();
+            IpAddr::V4(Ipv4Addr::new(octets[0], octets[1], octets[2], 0))
+        }
+        IpAddr::V6(address) => {
+            let mut octets = address.octets();
+            for byte in &mut octets[8..] {
+                *byte = 0;
+            }
+            IpAddr::V6(Ipv6Addr::from(octets))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    fn limiter() -> (tempfile::TempDir, RateLimiter) {
+        let directory = tempfile::tempdir().unwrap();
+        let limiter =
+            RateLimiter::open(&directory.path().join("limits.db"), vec![9_u8; 32]).unwrap();
+        (directory, limiter)
+    }
+
+    #[test]
+    fn the_limit_rejects_after_the_configured_number_of_events() {
+        let (_directory, limiter) = limiter();
+        let key = LimitKey {
+            name: "test".to_owned(),
+            limit: 2,
+            window_seconds: 3600,
+        };
+        assert!(limiter.allow(std::slice::from_ref(&key), 100).unwrap());
+        assert!(limiter.allow(std::slice::from_ref(&key), 101).unwrap());
+        assert!(!limiter.allow(&[key], 102).unwrap());
+    }
+
+    #[test]
+    fn different_windows_do_not_share_counters() {
+        let (_directory, limiter) = limiter();
+        let key = LimitKey {
+            name: "test".to_owned(),
+            limit: 1,
+            window_seconds: 60,
+        };
+        assert!(limiter.allow(std::slice::from_ref(&key), 100).unwrap());
+        assert!(!limiter.allow(std::slice::from_ref(&key), 101).unwrap());
+        assert!(limiter.allow(&[key], 160).unwrap());
+    }
+
+    #[test]
+    fn ip_hashes_hide_the_address_and_group_a_subnet() {
+        let (_directory, limiter) = limiter();
+        let first: IpAddr = "192.0.2.10".parse().unwrap();
+        let second: IpAddr = "192.0.2.11".parse().unwrap();
+        let hash = limiter.hash_ip("ip", first);
+        assert_eq!(hash.len(), 64);
+        assert!(!hash.contains("192.0.2.10"));
+        assert_eq!(
+            limiter.hash_subnet("net", first),
+            limiter.hash_subnet("net", second)
+        );
+        assert_ne!(limiter.hash_ip("ip", first), limiter.hash_ip("ip", second));
+    }
+}

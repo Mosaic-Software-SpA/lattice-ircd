@@ -9,6 +9,6 @@
 pub mod config_load;
 pub mod connection;
 pub mod runtime;
-pub mod tls;
+pub use ircd_tls as tls;
 
 pub use runtime::{run, run_with_shutdown};

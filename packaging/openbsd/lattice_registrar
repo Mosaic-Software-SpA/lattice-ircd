@@ -1,0 +1,34 @@
+#!/bin/ksh
+#
+# $OpenBSD$
+#
+# PROVIDE: lattice_registrar
+# REQUIRE: NETWORKING lattice_signer
+# BEFORE: LOGIN
+# KEYWORD: shutdown
+#
+# Public registration API on loopback. Terminate TLS with relayd/httpd; this
+# process holds no CA key and must never bind a public address.
+
+daemon="/usr/local/bin/lattice-registrar"
+config="/etc/lattice-registrar/web.toml"
+daemon_flags="--config ${config}"
+daemon_user="_lattice_registrar"
+daemon_logger="daemon.info"
+rc_bg="YES"
+
+. /etc/rc.d/rc.subr
+
+rc_pre() {
+	if ! id -u "${daemon_user}" >/dev/null 2>&1; then
+		echo "lattice_registrar: user ${daemon_user} does not exist" >&2
+		return 1
+	fi
+	if [ ! -r "${config}" ]; then
+		echo "lattice_registrar: ${config} is not readable" >&2
+		return 1
+	fi
+	return 0
+}
+
+rc_cmd "$1"

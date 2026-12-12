@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use ircd_core::config::{Config, ListenerConfig};
-use ircd_core::state::{Action, ConnId, ServerState};
+use ircd_core::state::{Action, CloseReason, ConnId, ServerState};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::{RwLock, mpsc, watch};
@@ -21,6 +21,13 @@ use crate::connection;
 use crate::tls;
 
 static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
+
+/// Idle time before the first TCP keepalive probe.
+const KEEPALIVE_TIME: Duration = Duration::from_secs(30);
+/// Interval between keepalive probes.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+/// Probes before the kernel reports the peer dead.
+const KEEPALIVE_RETRIES: u32 = 3;
 
 /// Events delivered to the single-owner state actor.
 #[derive(Debug)]
@@ -193,6 +200,9 @@ fn spawn_listener(
             let Ok((stream, peer)) = accepted else {
                 continue;
             };
+            if let Err(error) = configure_tcp_keepalive(&stream) {
+                warn!(peer = %peer, %error, "cannot enable TCP keepalive");
+            }
             let conn = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
             let events = events.clone();
             let revocations = revocations.clone();
@@ -306,13 +316,16 @@ async fn actor_loop(
                 let now = unix_now();
                 match event {
                     Event::Connected { conn, peer_host, tls, fingerprint, outbound, shutdown: conn_shutdown } => {
-                        let accepted = state.connect(conn, &peer_host, tls, fingerprint, now);
-                        handles.insert(conn, ConnHandle { outbound, shutdown: conn_shutdown });
-                        if accepted {
-                            info!(conn, peer = %peer_host, tls, "connection admitted");
-                        } else {
-                            info!(conn, peer = %peer_host, "connection refused");
+                        match state.connect(conn, &peer_host, tls, fingerprint, now) {
+                            Ok(()) => info!(conn, peer = %peer_host, tls, "connection admitted"),
+                            Err(refusal) => info!(
+                                conn,
+                                peer = %peer_host,
+                                reason = refusal.as_str(),
+                                "connection refused"
+                            ),
                         }
+                        handles.insert(conn, ConnHandle { outbound, shutdown: conn_shutdown });
                         pump(&mut state, &mut handles, now);
                     }
                     Event::Message { conn, message } => {
@@ -320,6 +333,7 @@ async fn actor_loop(
                         pump(&mut state, &mut handles, now);
                     }
                     Event::Disconnected { conn } => {
+                        state.note_close_reason(conn, CloseReason::TransportClosed);
                         state.disconnect(conn, now, "Connection closed");
                         if let Some(handle) = handles.remove(&conn) {
                             let _ = handle.shutdown.send(true);
@@ -373,6 +387,31 @@ fn pump(state: &mut ServerState, handles: &mut HashMap<ConnId, ConnHandle>, now:
         }
     }
     flush(state, handles);
+    log_closed(state);
+}
+
+fn log_closed(state: &mut ServerState) {
+    for closed in state.take_closed() {
+        info!(
+            conn = closed.conn,
+            peer = %closed.peer_host,
+            reason = closed.reason.as_str(),
+            "connection closed"
+        );
+    }
+}
+
+fn configure_tcp_keepalive(stream: &tokio::net::TcpStream) -> std::io::Result<()> {
+    let socket = socket2::SockRef::from(stream);
+    socket.set_keepalive(true)?;
+    let keepalive = socket2::TcpKeepalive::new().with_time(KEEPALIVE_TIME);
+    // OpenBSD exposes SO_KEEPALIVE but not the per-socket idle, interval, or
+    // probe-count knobs through socket2, so the system defaults apply there.
+    #[cfg(not(target_os = "openbsd"))]
+    let keepalive = keepalive
+        .with_interval(KEEPALIVE_INTERVAL)
+        .with_retries(KEEPALIVE_RETRIES);
+    socket.set_tcp_keepalive(&keepalive)
 }
 
 fn flush(state: &mut ServerState, handles: &HashMap<ConnId, ConnHandle>) {
@@ -385,7 +424,7 @@ fn flush(state: &mut ServerState, handles: &HashMap<ConnId, ConnHandle>) {
         }
     }
     for conn in overloaded {
-        state.request_close(conn);
+        state.request_close(conn, CloseReason::SendQueueOverflow);
     }
 }
 
@@ -413,5 +452,27 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+    use tokio::net::TcpStream;
+
+    #[tokio::test]
+    async fn accepted_connections_enable_tcp_keepalive() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move { TcpStream::connect(address).await.unwrap() });
+        let (stream, _) = listener.accept().await.unwrap();
+
+        configure_tcp_keepalive(&stream).unwrap();
+
+        let socket = socket2::SockRef::from(&stream);
+        assert!(socket.keepalive().unwrap());
+        let _ = client.await.unwrap();
     }
 }

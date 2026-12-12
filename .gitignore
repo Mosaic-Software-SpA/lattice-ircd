@@ -5,3 +5,6 @@
 /.tmp-cert-test/
 /ircd.toml
 *.log
+/crates/registrar-ui/pkg/
+/crates/registrar-ui/pkg-node/
+/crates/registrar-ui/static/

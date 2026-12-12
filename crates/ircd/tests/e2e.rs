@@ -121,10 +121,25 @@ async fn two_tls_clients_register_join_and_exchange_a_channel_message() {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let server = tokio::spawn(ircd::run_with_shutdown(config_path, shutdown_rx));
 
-    let connector = TlsConnector::from(Arc::new(
-        client_config(&certs.client_cert(), &certs.client_key(), &certs.ca()).unwrap(),
+    // Each client uses its own certificate: registration with a certificate
+    // that already owns a live session replaces that session.
+    let alice_connector = TlsConnector::from(Arc::new(
+        client_config(
+            &certs.client_cert_named("alice"),
+            &certs.client_key_named("alice"),
+            &certs.ca(),
+        )
+        .unwrap(),
     ));
-    let mut alice = connect(&connector, port).await;
+    let bob_connector = TlsConnector::from(Arc::new(
+        client_config(
+            &certs.client_cert_named("bob"),
+            &certs.client_key_named("bob"),
+            &certs.ca(),
+        )
+        .unwrap(),
+    ));
+    let mut alice = connect(&alice_connector, port).await;
     alice
         .write_all(b"NICK alice\r\nUSER alice 0 * :Alice\r\n")
         .await
@@ -135,7 +150,7 @@ async fn two_tls_clients_register_join_and_exchange_a_channel_message() {
     let joined = read_until(&mut alice, " 366 ").await;
     assert!(joined.contains("#room"));
 
-    let mut bob = connect(&connector, port).await;
+    let mut bob = connect(&bob_connector, port).await;
     bob.write_all(b"NICK bob\r\nUSER bob 0 * :Bob\r\n")
         .await
         .unwrap();

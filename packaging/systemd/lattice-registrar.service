@@ -1,0 +1,60 @@
+[Unit]
+Description=Lattice public registration web service (loopback, TLS terminated externally)
+Documentation=file:/usr/share/doc/lattice-ircd/docs/registration.md
+After=network.target lattice-signer.service
+Wants=lattice-signer.service
+ConditionPathExists=/etc/lattice-registrar/web.toml
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=lattice-registrar
+Group=lattice-registrar
+ExecStart=/usr/local/bin/lattice-registrar --config /etc/lattice-registrar/web.toml
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=15s
+KillMode=control-group
+
+Environment="RUST_LOG=registrar=info,warn"
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+# Loopback HTTP only. The public TLS listener belongs to relayd/nginx/Caddy and
+# forwards to this address. AF_UNIX is needed for the signer socket.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+StateDirectory=lattice-registrar
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/lattice-registrar /run/lattice-registrar
+ReadOnlyPaths=-/usr/share/lattice-registrar /etc/lattice-registrar
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+# The static UI is read-only. If it lives elsewhere, add a ReadOnlyPaths entry.
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+LimitNOFILE=8192
+TasksMax=512
+
+[Install]
+WantedBy=multi-user.target

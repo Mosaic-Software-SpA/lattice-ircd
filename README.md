@@ -33,6 +33,8 @@ document, and deliberately leaves out features that cannot be secured cheaply
 | Logging | No message bodies at default level; no credentials, keys, or tokens |
 | Memory safety | `unsafe_code = "forbid"` workspace-wide; no `unwrap`/`expect`/`panic` in non-test code |
 | Parsing | The parser, serialiser, mask matcher, and validators are property-tested against arbitrary bytes |
+| Registration | Browser-side ML-DSA-65 key generation; possession proof; proof of work; salted IP/subnet limits; isolated CA signer; 30-day certificates |
+| Renewal | `lattice-client` signs a domain-separated challenge, pins the CA, and atomically replaces the certificate |
 
 Certificate material never appears in the repository. Keys are created `0600` by
 `ircd-cert`; the server only reads them.
@@ -49,11 +51,13 @@ Certificate material never appears in the repository. Keys are created `0600` by
   pinned toolchain is built from source. The exact 1.100.0 toolchain was built
   and exercised natively on OpenBSD 8.0; see
   [`docs/bsd-rust-1.100.md`](docs/bsd-rust-1.100.md).
-- OpenSSL **4.x** (or ≥ 3.5 with ML-DSA enabled) for `ircd-cert` and the PQ test
+- OpenSSL **4.x** (or ≥ 3.5 with ML-DSA enabled) for `ircd-cert`, the signer's import verification, and the PQ test
   fixtures. FreeBSD 15.1 base OpenSSL qualifies. On OpenBSD the package
   installs the ML-DSA implementation as `/usr/local/bin/eopenssl35`; expose it
   as `openssl` in `PATH` for the credential tool and tests. The server itself
   links no OpenSSL.
+- `wasm-pack` and the `wasm32-unknown-unknown` target to build the registration
+  UI (`crates/registrar-ui/build-static.sh`).
 
 ## Quickstart
 
@@ -80,6 +84,46 @@ openssl s_client -connect 127.0.0.1:6697 -tls1_3 \
 ```
 
 `scripts/gen-certs.sh` performs step 2 with safe defaults.
+
+## Crates
+
+| Crate | Purpose |
+| --- | --- |
+| `ircd-core` | Pure protocol, state machine, limits, configuration validation |
+| `ircd` | TLS listener, runtime, actor, logging |
+| `ircd-tls` | Shared TLS 1.3 / `X25519MLKEM768` / ML-DSA policy |
+| `ircd-cert` | CA and credential tool, also exposed as a library |
+| `lattice-client` | Loopback PQ bridge with automatic certificate renewal |
+| `registrar` | Public web service and isolated CA signer |
+| `registrar-ui` | WASM browser key generation and proof of work |
+
+## Registration and automatic renewal
+
+The optional registration portal lets a user request a 30-day client
+certificate from a browser. The browser generates the ML-DSA-65 keypair and
+keeps the private key; the server receives only the public key, a possession
+signature, and a proof-of-work solution. The public web service holds no CA key
+and reaches the isolated signer over a Unix socket. See
+[`docs/registration.md`](docs/registration.md) for the architecture, threat
+model, OpenBSD/systemd deployment, API, and separate-signing-host guidance.
+
+The recommended client is `lattice-client`. It accepts plaintext IRC on
+`127.0.0.1:6667` only, opens a fresh post-quantum mutual-TLS connection for each
+local client, and renews the certificate automatically:
+
+```bash
+lattice-client import \
+  --account alice \
+  --server irc.mosiac.software:6697 \
+  --registrar https://irc.mosiac.software/register \
+  --cert alice.pem --key alice-key.pem --ca ca.pem
+lattice-client run
+```
+
+Point Halloy or another IRC client at `127.0.0.1:6667` with TLS disabled. The
+loopback hop never leaves the machine; the server still sees mandatory PQ
+mutual TLS. See [`docs/client-access.md`](docs/client-access.md) for the
+socat/OpenSSL fallback and the direct-connection configuration.
 
 A failure to connect almost always means one of: the client sent no certificate,
 the client certificate was not signed by `client_ca_file`, the client offered only
@@ -123,6 +167,7 @@ SAN before it reaches OpenSSL.
 init-ca        create an ML-DSA CA (ca.pem, ca-key.pem)
 issue-server   issue an ML-DSA server certificate with DNS/IP SANs
 issue-client   issue an ML-DSA client certificate (short validity recommended)
+sign-public-key issue a client certificate for an externally generated key
 show           print subject, issuer, dates, signature algorithm, fingerprint
 fingerprint    print the sha256:<hex> value used by the revocation list
 hash-password  read and confirm an operator password, print an Argon2id hash
@@ -134,9 +179,12 @@ connections are refused immediately after the TLS handshake, before registration
 The file accepts one `sha256:<hex>` (or bare 64-hex) value per line and `#`
 comments.
 
-Client certificates should be short-lived (90 days is the default) and unique per
-device or user. The server does not issue certificates at runtime; keep the CA key
-offline and issue credentials out of band.
+Client certificates are short-lived. The public portal issues 30-day
+certificates and `lattice-client` renews them automatically; manually issued
+credentials default to 90 days and should be unique per device or user. The
+IRC server never reads the CA private key. The optional registration signer
+holds it, runs without a network listener, and should be separated onto its own
+host or an HSM for high-assurance deployments; see `docs/registration.md`.
 
 ## Protocol support
 
@@ -240,7 +288,11 @@ that bridge.
 crates/ircd-core   pure protocol and state machine: parser, commands, modes,
                    flood control, authentication, configuration validation
 crates/ircd        runtime: TLS policy, listeners, connection actor, config loading
+crates/ircd-tls    shared TLS 1.3 / PQ-group / ML-DSA policy
 crates/ircd-cert   CA and credential issuance around the system OpenSSL
+crates/lattice-client  loopback PQ bridge and automatic renewal
+crates/registrar   registration web service and isolated signer
+crates/registrar-ui    browser WASM key generation and proof of work
 docs/adr           architecture decisions
 scripts            operator helpers
 ```
@@ -251,11 +303,13 @@ scripts            operator helpers
   FreeBSD rc.d unit from `packaging/`; see `packaging/README.md` for the
   account, file layout, and commands.
 - Run as an unprivileged, dedicated user with no shell.
-- Keep `ca-key.pem` offline; the server needs only `ca.pem`, the server key, and
-  the server certificate.
+- Keep the IRC server away from `ca-key.pem`. The registration signer may hold
+  it on the same host only as a separate, networkless user; otherwise keep it
+  offline or on a dedicated signing host/HSM. See `docs/registration.md`.
 - Mount certificate material read-only and verify `0600` key permissions.
 - Terminate only this server on the TLS port; do not place a TLS-terminating proxy
-  in front of it, which would remove the client certificate identity.
+  in front of it, which would remove the client certificate identity. The web
+  registration UI is the one service that *should* sit behind a TLS terminator.
 - Set `RUST_LOG=ircd=info,ircd_core=info` (default) and ship logs to a protected
   sink. Do not enable body-level debug logging in production.
 - Back up configuration and revocation data; never back up the CA key to an online

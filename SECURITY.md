@@ -41,6 +41,13 @@ The server protects:
 - **Credential handling** — operator passwords are Argon2id PHC hashes;
   verification is constant-time; `PASS`/`OPER` buffers are zeroized and never
   logged. Message bodies are not logged at the default level.
+- **Public registration** — the browser generates the client keypair; the
+  server receives only a public key, a possession signature, and a proof of
+  work. The public web process holds no CA key. The isolated signer enforces
+  one-time challenges, account uniqueness, a global cap, and a minimum renewal
+  interval. IP addresses are stored only as salted hashes. See
+  [`docs/registration.md`](registration.md) and
+  [`docs/adr/0005-public-registration.md`](adr/0005-public-registration.md).
 - **Availability under abuse** — per-connection flood token bucket, send-queue
   byte cap, per-IP connection cap, registration/PING/handshake timeouts, and
   bounded parser/state limits.
@@ -51,6 +58,10 @@ Out of scope:
   certificate and issue a new one.
 - A compromised CA private key. Rotate the CA, reissue all credentials, and
   update every server and client trust store.
+- Host-root compromise of a deployment that keeps the signer and the public web
+  service on the same machine. The processes are isolated by user, Unix socket,
+  and (on systemd) network namespace, but root can read the CA key. Use a
+  separate signing host or HSM for high-assurance deployments.
 - Side channels in the host OS, hypervisor, or hardware.
 - Denial of service below the IRC layer (for example, link saturation).
 - An operator deliberately weakening the configuration. Review configuration
@@ -60,10 +71,10 @@ Out of scope:
 
 Every change runs `cargo deny check` in CI, which includes the RustSec advisory
 database. The most recent full review is
-[`docs/security/dependency-audit-2026-12-04.md`](docs/security/dependency-audit-2026-12-04.md):
-the resolved graph had no known advisories, no yanked or unmaintained crates,
-and every direct dependency was at its latest stable release. Treat that report
-as a point-in-time review and repeat it whenever the lockfile changes.
+[`docs/security/dependency-audit-2026-12-07.md`](security/dependency-audit-2026-12-07.md):
+the 0.2.0 graph (registration, signer, client, WASM UI) had no known
+advisories, yanked or unmaintained crates, or disallowed licenses. Treat that
+report as a point-in-time review and repeat it whenever the lockfile changes.
 
 ## Security design notes
 
@@ -87,12 +98,16 @@ as a point-in-time review and repeat it whenever the lockfile changes.
 ## Deployment guidance
 
 - Run as a dedicated unprivileged user; drop all capabilities.
-- Keep the CA private key offline. The server needs the CA certificate only for
-  verifying clients, not the CA key.
-- Use short-lived, per-device client certificates (90 days by default).
+- The IRC server needs the CA certificate only for verifying clients, never the
+  CA key. The optional registration signer may hold the key in a separate user
+  with no network listener; prefer a separate signing host or HSM.
+- Use short-lived, per-device client certificates (30 days through the portal,
+  90 days for manual issuance).
 - Protect private keys with `0600` ownership and a read-only mount.
-- Do not terminate TLS in a proxy: it would remove the client-certificate
-  identity that the server relies on.
+- Do not terminate TLS in a proxy in front of the IRC listener: it would remove
+  the client-certificate identity that the server relies on. The registration
+  web UI is the exception; terminate its TLS in relayd or an equivalent and
+  keep the Rust service on loopback.
 - Monitor and alert on handshake failures, revocation events, send-queue
   overflow, and flood drops.
 - Keep Rust, `rustls`, `aws-lc-rs`, and OpenSSL patched; run `cargo deny check`

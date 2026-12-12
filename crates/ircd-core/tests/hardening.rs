@@ -5,6 +5,7 @@ mod common;
 
 use common::TestServer;
 use ircd_core::config::Config;
+use ircd_core::state::{AdmissionRefusal, CloseReason};
 
 #[test]
 fn flood_bucket_drops_messages_beyond_the_burst() {
@@ -48,6 +49,11 @@ fn registration_timeout_marks_a_silent_connection_for_close() {
             .any(|line| line.contains("Registration timeout"))
     );
     assert!(server.state.should_close(1));
+
+    server.state.disconnect(1, server.now, "Closing Link");
+    let closed = server.state.take_closed();
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].reason, CloseReason::RegistrationTimeout);
 }
 
 #[test]
@@ -68,6 +74,11 @@ fn idle_users_get_a_ping_and_then_a_ping_timeout() {
     server.advance(240);
     server.state.sweep_connections(server.now);
     assert!(server.state.should_close(1));
+
+    server.state.disconnect(1, server.now, "Closing Link");
+    let closed = server.state.take_closed();
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].reason, CloseReason::PingTimeout);
 }
 
 #[test]
@@ -81,12 +92,14 @@ fn per_ip_connection_cap_rejects_the_sixth_connection() {
             server
                 .state
                 .connect(conn, "198.51.100.9", true, None, server.now)
+                .is_ok()
         );
     }
-    assert!(
-        !server
+    assert_eq!(
+        server
             .state
-            .connect(6, "198.51.100.9", true, None, server.now)
+            .connect(6, "198.51.100.9", true, None, server.now),
+        Err(AdmissionRefusal::TooManyConnections)
     );
     let lines = server.lines_for(6);
     assert!(
@@ -102,10 +115,11 @@ fn a_deny_mask_refuses_the_connection() {
     config.flood.enabled = false;
     config.access.deny = vec!["198.51.100.*".to_owned()];
     let mut server = TestServer::with_config(config);
-    assert!(
-        !server
+    assert_eq!(
+        server
             .state
-            .connect(1, "198.51.100.7", true, None, server.now)
+            .connect(1, "198.51.100.7", true, None, server.now),
+        Err(AdmissionRefusal::AccessDenied)
     );
     let lines = server.lines_for(1);
     assert!(lines.iter().any(|line| line.contains("banned")));

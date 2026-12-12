@@ -10,8 +10,8 @@ use crate::message::{Command, Message};
 use crate::numeric::*;
 use crate::proto;
 use crate::state::{
-    ConnectionPhase, ConnectionState, NickHistoryEntry, ServerState, UnavailableKind, User,
-    UserModes,
+    CloseReason, ConnectionPhase, ConnectionState, NickHistoryEntry, ServerState, UnavailableKind,
+    User, UserModes,
 };
 
 struct CommandSpec {
@@ -242,11 +242,20 @@ impl ServerState {
         }
         let folded = casemap::fold_str(nick);
         let current_user = self.user_for_conn(conn).map(|user| user.id);
-        if let Some(owner) = self.users_by_nick.get(&folded)
-            && Some(*owner) != current_user
+        if let Some(owner) = self.users_by_nick.get(&folded).copied()
+            && Some(owner) != current_user
         {
-            self.numeric(conn, ERR_NICKNAMEINUSE, vec![raw.to_vec()]);
-            return;
+            // Defer a collision with the same client certificate to
+            // `try_register`, which replaces the old session only once the new
+            // connection has sent both NICK and USER. A first NICK alone must
+            // not displace a live session.
+            let owner_conn = self.users.get(&owner).map(|user| user.conn);
+            let shares_credential = current_user.is_none()
+                && owner_conn.is_some_and(|owner_conn| self.shares_credential(conn, owner_conn));
+            if !shares_credential {
+                self.numeric(conn, ERR_NICKNAMEINUSE, vec![raw.to_vec()]);
+                return;
+            }
         }
         if self.is_unavailable(nick, UnavailableKind::Nick, now) {
             self.numeric(conn, ERR_UNAVAILRESOURCE, vec![raw.to_vec()]);
@@ -354,9 +363,12 @@ impl ServerState {
             return;
         }
         let folded = casemap::fold_str(&nick);
-        if self.users_by_nick.contains_key(&folded) {
-            self.numeric(conn, ERR_NICKNAMEINUSE, vec![nick.into_bytes()]);
-            return;
+        if let Some(owner) = self.users_by_nick.get(&folded).copied() {
+            let owner_conn = self.users.get(&owner).map(|user| user.conn);
+            if !owner_conn.is_some_and(|owner_conn| self.shares_credential(conn, owner_conn)) {
+                self.numeric(conn, ERR_NICKNAMEINUSE, vec![nick.into_bytes()]);
+                return;
+            }
         }
         if self.is_unavailable(&nick, UnavailableKind::Nick, now) {
             self.numeric(conn, ERR_UNAVAILRESOURCE, vec![nick.into_bytes()]);
@@ -365,17 +377,24 @@ impl ServerState {
         if let Some(hash) = &self.config.server.password_hash {
             let Some(password) = password else {
                 self.numeric(conn, ERR_PASSWDMISMATCH, Vec::new());
-                self.request_close(conn);
+                self.request_close(conn, CloseReason::AuthenticationFailed);
                 return;
             };
             match auth::verify_password(&password, hash) {
                 Ok(true) => {}
                 _ => {
                     self.numeric(conn, ERR_PASSWDMISMATCH, Vec::new());
-                    self.request_close(conn);
+                    self.request_close(conn, CloseReason::AuthenticationFailed);
                     return;
                 }
             }
+        }
+
+        // A client certificate identifies its holder. Registration from the
+        // same certificate replaces any older live session, so a reconnect
+        // cannot be blocked by the stale transport of a previous connection.
+        for replaced in self.credential_siblings(conn) {
+            self.replace_session(replaced, now);
         }
 
         let user_id = self.next_user_id;
@@ -548,6 +567,7 @@ impl ServerState {
             .param(0)
             .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
             .unwrap_or_else(|| "Client Quit".to_owned());
+        self.note_close_reason(conn, CloseReason::ClientQuit);
         self.disconnect(conn, now, &reason);
     }
 

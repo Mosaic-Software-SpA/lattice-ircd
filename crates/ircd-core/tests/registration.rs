@@ -101,6 +101,83 @@ fn duplicate_nick_gets_433_and_does_not_replace_the_owner() {
 }
 
 #[test]
+fn a_new_session_with_the_same_certificate_reclaims_its_nick() {
+    let mut server = TestServer::new();
+    server.connect_with_fingerprint(1, [7_u8; 32]);
+    server.send(1, "NICK cassidy");
+    server.send(1, "USER cassidy 0 * :Cassidy");
+    server.lines_for(1);
+
+    server.connect_with_fingerprint(2, [7_u8; 32]);
+    server.send(2, "NICK cassidy");
+    server.send(2, "USER cassidy 0 * :Cassidy");
+
+    let lines = server.all_lines();
+    let second: Vec<String> = lines
+        .iter()
+        .filter(|(conn, _)| *conn == 2)
+        .map(|(_, line)| line.clone())
+        .collect();
+    assert!(has_numeric(&second, "001"));
+    assert!(
+        server
+            .state
+            .find_user("cassidy")
+            .is_some_and(|user| user.conn == 2)
+    );
+    assert_eq!(server.state.connection_count(), 1);
+    assert!(
+        lines.iter().any(|(conn, line)| *conn == 1
+            && line.contains("Connection replaced by a new session")),
+        "the replaced session must be told why it was closed: {lines:#?}"
+    );
+}
+
+#[test]
+fn a_new_session_with_the_same_certificate_replaces_a_session_on_a_different_nick() {
+    let mut server = TestServer::new();
+    server.connect_with_fingerprint(1, [9_u8; 32]);
+    server.send(1, "NICK cassidy");
+    server.send(1, "USER cassidy 0 * :Cassidy");
+    server.lines_for(1);
+
+    server.connect_with_fingerprint(2, [9_u8; 32]);
+    server.send(2, "NICK cassidy2");
+    server.send(2, "USER cassidy2 0 * :Cassidy");
+
+    assert!(has_numeric(&server.lines_for(2), "001"));
+    assert!(server.state.find_user("cassidy2").is_some());
+    assert!(server.state.find_user("cassidy").is_none());
+    assert_eq!(server.state.connection_count(), 1);
+}
+
+#[test]
+fn certificate_less_connections_do_not_share_an_identity() {
+    let mut server = TestServer::new();
+    assert!(
+        server
+            .state
+            .connect(1, "203.0.113.7", false, None, server.now)
+            .is_ok()
+    );
+    assert!(
+        server
+            .state
+            .connect(2, "203.0.113.7", false, None, server.now)
+            .is_ok()
+    );
+    server.send(1, "NICK alice");
+    server.send(1, "USER alice 0 * :Alice");
+    server.lines_for(1);
+
+    server.send(2, "NICK alice");
+
+    assert!(has_numeric(&server.lines_for(2), "433"));
+    assert_eq!(server.state.find_user("alice").unwrap().conn, 1);
+    assert_eq!(server.state.connection_count(), 2);
+}
+
+#[test]
 fn a_temporarily_unavailable_nick_gets_437() {
     let mut server = TestServer::new();
     let until = server.now + 60;

@@ -1,0 +1,30 @@
+Lattice IRC acceptable use policy
+=================================
+
+Version: 2026-12-07
+
+Lattice is a private, certificate-only IRC service. By requesting a
+certificate you agree to this policy.
+
+1. One person, one account. Do not create accounts in bulk or automate
+   registration.
+2. Do not use Lattice to harass, threaten, defraud, distribute malware, or
+   break the law.
+3. Do not attempt to disrupt the server, evade rate limits, or probe other
+   users' credentials.
+4. Your certificate and private key are bearer credentials. Keep the private
+   key private and at file mode 0600. Anyone with both files can connect as
+   you.
+5. Certificates are valid for 30 days and renew automatically through
+   lattice-client. The operator may revoke any certificate at any time,
+   without notice, for abuse or operational reasons.
+6. Registration metadata is retained only as long as needed to operate the
+   service: salted hashes of connection addresses for 30 days, and account
+   and certificate metadata until 30 days after certificate expiry. No email
+   address is collected.
+7. This service is provided as-is, without warranty. The operator is not
+   liable for availability, data loss, or misuse of a credential you failed
+   to protect.
+
+Report abuse or security issues to security@mosiac.software. For sensitive
+reports, use the process in SECURITY.md in the project repository.

@@ -35,7 +35,7 @@ ReadOnlyPaths=/etc/lattice-ircd
 PrivateTmp=true
 PrivateDevices=true
 # If a CA private key is present, make it unreadable to the service:
-# InaccessiblePaths=/etc/lattice-ircd/ca-key.pem
+# InaccessiblePaths=/etc/lattice-signer/ca/ca-key.pem
 
 # Kernel and process surface.
 ProtectKernelTunables=true

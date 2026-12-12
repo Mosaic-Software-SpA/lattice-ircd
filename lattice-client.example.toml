@@ -1,0 +1,30 @@
+# Lattice client configuration.
+#
+# Normally written by `lattice-client import`; keep this file and the
+# credential next to it in ~/.config/lattice-ircd/client/ (mode 0700).
+
+[client]
+account = "alice"
+
+# Public IRC listener with mandatory post-quantum mutual TLS.
+server = "irc.mosiac.software:6697"
+
+# HTTPS registration service used for automatic renewal.
+registrar = "https://irc.mosiac.software/register"
+
+# Local plaintext listener for IRC clients. Loopback only; the bridge refuses
+# any non-loopback address.
+listen = "127.0.0.1:6667"
+
+certificate = "alice.pem"
+private_key = "alice-key.pem"
+ca = "ca.pem"
+
+# Renew when this many days remain; check every few hours.
+renew_before_days = 10
+check_interval_hours = 6
+max_connections = 64
+
+# Used only to sign a renewal challenge for legacy OpenSSL-format keys.
+# Browser-issued seed-format keys are signed in-process without OpenSSL.
+openssl = "openssl"
