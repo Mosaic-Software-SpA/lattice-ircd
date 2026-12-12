@@ -38,9 +38,14 @@ impl TestServer {
     }
 
     pub fn connect(&mut self, id: u64) {
+        self.connect_with_fingerprint(id, [id as u8; 32]);
+    }
+
+    pub fn connect_with_fingerprint(&mut self, id: u64, fingerprint: [u8; 32]) {
         assert!(
             self.state
-                .connect(id, "203.0.113.7", true, Some([id as u8; 32]), self.now),
+                .connect(id, "203.0.113.7", true, Some(fingerprint), self.now)
+                .is_ok(),
             "the test connection must be accepted"
         );
     }

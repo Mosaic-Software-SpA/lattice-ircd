@@ -74,6 +74,25 @@ async fn registration_accepts_nick_and_user_in_either_order() {
 }
 
 #[tokio::test]
+async fn a_reconnect_with_the_same_client_certificate_replaces_the_old_session() {
+    let Some(certs) = certs() else { return };
+    let server = TestServer::start(certs, |_| {}).await;
+
+    let mut first = TestClient::connect(&server, certs, "alice").await;
+    first.register("cassidy").await;
+
+    let mut second = TestClient::connect(&server, certs, "alice").await;
+    second.register("cassidy").await;
+
+    let lines = first.lines_until_eof().await;
+    assert_has_text(&lines, "Connection replaced by a new session");
+
+    second.send("PING still-here").await;
+    let lines = second.read_until("PONG").await;
+    assert_has_text(&lines, "still-here");
+}
+
+#[tokio::test]
 async fn nickname_and_registration_errors_use_the_documented_numerics() {
     let Some(certs) = certs() else { return };
     let server = TestServer::start(certs, |_| {}).await;

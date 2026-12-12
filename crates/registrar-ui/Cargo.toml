@@ -1,0 +1,20 @@
+[package]
+name = "registrar-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Browser-side ML-DSA-65 key generation and proof of work for Lattice"
+
+[lints]
+workspace = true
+
+[lib]
+name = "registrar_ui"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "pkcs8", "zeroize"] }
+pkcs8 = { version = "0.11.0", features = ["pem"] }
+sha2 = "0.11.3"
+wasm-bindgen = "0.2.130"

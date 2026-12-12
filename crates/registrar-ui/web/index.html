@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <meta name="description" content="Request a post-quantum client certificate for Lattice IRC.">
+  <title>Lattice IRC — request a client certificate</title>
+  <link rel="stylesheet" href="/register/style.css">
+</head>
+<body>
+  <main>
+    <header>
+      <p class="eyebrow">Lattice IRC</p>
+      <h1>Request a client certificate</h1>
+      <p class="lede">
+        The only way to connect to Lattice is with TLS 1.3,
+        <code>X25519MLKEM768</code> key exchange, and an ML-DSA-65 client
+        certificate. Your private key is generated in this browser and never
+        leaves it.
+      </p>
+    </header>
+
+    <section class="card" aria-labelledby="form-heading">
+      <h2 id="form-heading">Create an account</h2>
+      <form id="register-form" novalidate>
+        <div class="field">
+          <label for="account">Account name</label>
+          <input id="account" name="account" autocomplete="username"
+                 spellcheck="false" autocapitalize="none" maxlength="64"
+                 pattern="[A-Za-z0-9._-]+" required
+                 aria-describedby="account-help">
+          <p id="account-help" class="help">
+            1–64 characters: letters, digits, <code>.</code>, <code>-</code>,
+            and <code>_</code>, not starting with <code>.</code> or
+            <code>-</code>. This becomes your certificate name; your IRC nick
+            is still chosen by your client.
+          </p>
+        </div>
+
+        <div class="honeypot" aria-hidden="true">
+          <label for="website">Website</label>
+          <input id="website" name="website" tabindex="-1" autocomplete="off">
+        </div>
+
+        <div class="checkbox">
+          <input id="terms" name="terms" type="checkbox" required>
+          <label for="terms">
+            I accept the <a href="/register/aup.txt" target="_blank" rel="noopener">acceptable use policy</a>
+            (version <span id="terms-version">—</span>) and understand that
+            this certificate is a bearer credential.
+          </label>
+        </div>
+
+        <button id="submit" type="submit">Create account and certificate</button>
+        <p id="status" class="status" role="status" aria-live="polite"></p>
+      </form>
+    </section>
+
+    <section id="result" class="card" aria-labelledby="result-heading" hidden>
+      <h2 id="result-heading">Your certificate is ready</h2>
+      <p class="warning">
+        Download the private key now. It is held only in this tab and cannot be
+        recovered. Keep it at mode <code>0600</code> and never share it.
+      </p>
+      <div class="downloads">
+        <a id="download-cert" class="button" download>Download certificate</a>
+        <a id="download-key" class="button" download>Download private key</a>
+        <a id="download-ca" class="button" download>Download CA certificate</a>
+      </div>
+      <p id="fingerprint" class="fingerprint"></p>
+
+      <h3>Install and connect</h3>
+      <p>
+        The <code>lattice-client</code> bridge accepts plaintext IRC on
+        <code>127.0.0.1:6667</code> and makes the post-quantum mutual-TLS
+        connection for you. It renews the certificate automatically.
+      </p>
+      <pre id="instructions" tabindex="0"></pre>
+      <button id="copy" type="button" class="secondary">Copy instructions</button>
+      <p class="help">
+        Server: <span id="server-name">—</span>. Point your IRC client at
+        <code>127.0.0.1</code> port <code>6667</code> with TLS disabled; the
+        loopback hop never leaves your machine.
+      </p>
+    </section>
+
+    <section class="card" aria-labelledby="about-heading">
+      <h2 id="about-heading">What this service does</h2>
+      <ul>
+        <li>Generates an ML-DSA-65 keypair in your browser.</li>
+        <li>Proves possession of the key without sending it.</li>
+        <li>Signs a 30-day client certificate with the Lattice CA.</li>
+        <li>Issues a new certificate automatically while your key is valid.</li>
+      </ul>
+      <p class="help">
+        No email address is collected. Connection metadata used for abuse
+        prevention is stored as salted hashes, not raw IP addresses. See the
+        <a href="/register/aup.txt" target="_blank" rel="noopener">acceptable use policy</a>.
+      </p>
+    </section>
+  </main>
+  <noscript>
+    <p class="noscript">This form needs JavaScript and WebAssembly to generate
+    your key locally. Nothing works without them.</p>
+  </noscript>
+  <script type="module" src="/register/app.js"></script>
+</body>
+</html>

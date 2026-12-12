@@ -122,6 +122,31 @@ jobs:
       - run: cargo deny check
       - run: cargo build --release
 
+  wasm:
+    name: registrar UI (wasm + node smoke test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.100.0
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install wasm-pack
+        run: cargo install wasm-pack --version 0.15.1 --locked
+      - name: Lint the wasm target
+        run: cargo clippy --target wasm32-unknown-unknown -p registrar-ui -- -D warnings
+      - name: Build the node package and verify keygen/signature/PoW
+        run: |
+          wasm-pack build crates/registrar-ui --target nodejs --release \
+            --out-dir "$RUNNER_TEMP/ui-node"
+          node scripts/test-registrar-ui.mjs "$RUNNER_TEMP/ui-node"
+      - name: Build the static web package
+        run: crates/registrar-ui/build-static.sh
+
   version-bump:
     name: version and changelog
     if: github.event_name == 'pull_request'

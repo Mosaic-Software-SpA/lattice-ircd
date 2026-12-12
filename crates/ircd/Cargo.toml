@@ -19,10 +19,12 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
-ircd-core = { version = "0.1.1", path = "../ircd-core" }
+ircd-core = { version = "0.2.0", path = "../ircd-core" }
+ircd-tls = { version = "0.2.0", path = "../ircd-tls" }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "logging", "std"] }
 rustls-pki-types = "1.16.0"
 sha2 = "0.11.3"
+socket2 = { version = "0.6.5", features = ["all"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "io-util", "macros", "signal", "time", "sync"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "logging"] }
 toml = "1.2.3"
