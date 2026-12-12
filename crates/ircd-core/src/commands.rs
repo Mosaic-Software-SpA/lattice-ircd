@@ -10,7 +10,8 @@ use crate::message::{Command, Message};
 use crate::numeric::*;
 use crate::proto;
 use crate::state::{
-    Action, Channel, ChannelModes, MaskEntry, Membership, ServerState, UnavailableKind, User,
+    Action, Channel, ChannelModes, CloseReason, MaskEntry, Membership, ServerState,
+    UnavailableKind, User,
 };
 
 struct ModeChange {
@@ -1507,6 +1508,7 @@ impl ServerState {
         self.send_to_user(target.id, &kill);
         let until = now.saturating_add(self.config.limits.nick_delay_s);
         self.reserve_unavailable(&target.nick, UnavailableKind::Nick, until);
+        self.note_close_reason(target.conn, CloseReason::Killed);
         self.disconnect(target.conn, now, &reason);
     }
 

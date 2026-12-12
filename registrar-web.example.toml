@@ -1,0 +1,39 @@
+# Lattice registration web service configuration.
+#
+# This process holds no CA key. It binds loopback only and must sit behind a TLS
+# terminator (OpenBSD relayd/httpd, nginx, Caddy, or a load balancer) that
+# serves https://irc.example.com/register and forwards to this address.
+#
+# Install as /etc/lattice-registrar/web.toml and run:
+#   lattice-registrar --config /etc/lattice-registrar/web.toml
+
+[web]
+bind = "127.0.0.1:8080"
+
+# Unix socket of the isolated signer. Both processes share the socket group.
+signer_socket = "/var/run/lattice-registrar/signer.sock"
+
+# Rate-limit counters only; accounts live in the signer database.
+database = "/var/db/lattice-registrar/web.db"
+
+# Built UI: copy crates/registrar-ui/web/* and crates/registrar-ui/pkg/ here.
+# The directory is read-only to the web service.
+static_dir = "/var/www/lattice-registrar"
+
+# At least 32 random bytes, mode 0600, owned by the web user:
+#   openssl rand -out /etc/lattice-registrar/rate-salt 32
+#   chmod 600 /etc/lattice-registrar/rate-salt
+rate_limit_salt = "/etc/lattice-registrar/rate-salt"
+
+# Trust X-Forwarded-For only because the TLS terminator is on loopback. The
+# service takes the last address in the header, which is the one appended by
+# the trusted proxy; a client-supplied prefix cannot spoof it.
+trust_forwarded_for = true
+
+terms_version = "2026-12-07"
+
+# Shown in the generated lattice-client install instructions.
+irc_server = "irc.mosiac.software:6697"
+
+registration_enabled = true
+max_body_bytes = 32768

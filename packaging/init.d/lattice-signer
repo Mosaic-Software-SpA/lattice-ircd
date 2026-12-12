@@ -1,0 +1,107 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          lattice-signer
+# Required-Start:    $local_fs
+# Required-Stop:     $local_fs
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: Lattice isolated CA signer
+# Description:       Unix-socket signer that owns the Lattice CA key.
+### END INIT INFO
+
+set -u
+umask 077
+
+DAEMON=/usr/local/bin/lattice-signer
+CONFIG=/etc/lattice-registrar/signer.toml
+USER=lattice-signer
+GROUP=lattice-registrar
+PIDFILE=/run/lattice-signer/lattice-signer.pid
+RUST_LOG=${RUST_LOG:-registrar=info,warn}
+export RUST_LOG
+
+if [ -r /etc/default/lattice-signer ]; then
+    # shellcheck disable=SC1091
+    . /etc/default/lattice-signer
+fi
+
+SSD=$(command -v start-stop-daemon || true)
+
+is_running() {
+    [ -f "$PIDFILE" ] || return 1
+    pid=$(cat "$PIDFILE" 2>/dev/null) || return 1
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+require_root() {
+    if [ "$(id -u)" -ne 0 ]; then
+        echo "lattice-signer: this action must run as root" >&2
+        exit 4
+    fi
+}
+
+require_setup() {
+    if [ -z "$SSD" ]; then
+        echo "lattice-signer: start-stop-daemon is required" >&2
+        exit 6
+    fi
+    if ! id "$USER" >/dev/null 2>&1; then
+        echo "lattice-signer: service user $USER does not exist" >&2
+        exit 6
+    fi
+    if [ ! -r "$CONFIG" ]; then
+        echo "lattice-signer: $CONFIG is not readable" >&2
+        exit 6
+    fi
+    if [ ! -x "$DAEMON" ]; then
+        echo "lattice-signer: $DAEMON is not executable" >&2
+        exit 6
+    fi
+}
+
+do_start() {
+    require_root
+    require_setup
+    if is_running; then
+        echo "lattice-signer is already running"
+        return 0
+    fi
+    install -d -m 0755 -o "$USER" -g "$GROUP" "$(dirname "$PIDFILE")" || return 1
+    "$SSD" --start --quiet --background --make-pidfile \
+        --pidfile "$PIDFILE" --chuid "$USER:$GROUP" \
+        --exec "$DAEMON" -- --config "$CONFIG" serve || return 1
+    echo "lattice-signer started"
+}
+
+do_stop() {
+    require_root
+    if ! is_running; then
+        echo "lattice-signer is not running"
+        rm -f "$PIDFILE"
+        return 0
+    fi
+    "$SSD" --stop --quiet --retry=TERM/15/KILL/5 --pidfile "$PIDFILE" || return 1
+    rm -f "$PIDFILE"
+    echo "lattice-signer stopped"
+}
+
+case "${1:-}" in
+    start) do_start ;;
+    stop) do_stop ;;
+    restart) do_stop && do_start ;;
+    force-reload) do_stop && do_start ;;
+    reload|status)
+        if is_running; then
+            echo "lattice-signer is running"
+            exit 0
+        fi
+        echo "lattice-signer is not running"
+        exit 3
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|force-reload|status}" >&2
+        exit 2
+        ;;
+esac
+
+exit $?

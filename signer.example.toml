@@ -1,0 +1,46 @@
+# Lattice signer configuration (isolated CA process).
+#
+# The signer has no network listener. It owns the CA private key, the account
+# database, and the Unix socket consumed by the public web service.
+#
+# On OpenBSD install this file as /etc/lattice-registrar/signer.toml and run:
+#   lattice-signer --config /etc/lattice-registrar/signer.toml serve
+
+[signer]
+# Signer-owned state. Directory mode 0700; database mode 0600.
+database = "/var/db/lattice-signer/signer.db"
+
+# Dedicated directory owned by the signer user, mode 0700. Keeping the CA out
+# of the IRC server's config tree means the IRC user can never traverse to it.
+ca_dir = "/etc/lattice-signer/ca"
+
+# Socket consumed by the web service. Put it in a setgid directory owned by
+# the signer and grouped to the web service, for example:
+#   install -d -o _lattice_signer -g _lattice_registrar -m 2770 /var/run/lattice-registrar
+socket = "/var/run/lattice-registrar/signer.sock"
+
+# OpenSSL used only to verify an administrator's imported certificate.
+# OpenBSD: /usr/local/bin/eopenssl35 (or an `openssl` shim earlier in PATH).
+# Linux/FreeBSD: openssl.
+openssl = "openssl"
+
+# Short-lived certificates; renewal happens well before expiry.
+certificate_days = 30
+renew_before_days = 10
+
+# Outside the renewal window, refuse more than one issuance per this many days.
+min_renew_interval_days = 7
+
+# Hard cap even if the public web process is compromised.
+global_daily_accounts = 200
+
+# SHA-256 proof-of-work difficulty in leading zero bits. 18 is roughly a few
+# seconds in a browser; raise it if registration abuse increases.
+pow_difficulty = 18
+challenge_ttl_seconds = 600
+min_challenge_age_seconds = 2
+
+# Appended with `sha256:<hex>` lines when an account is revoked. Point the IRC
+# server's [tls] revocation_file here and run the operator REHASH command after
+# revoking.
+revocation_file = "/etc/lattice-ircd/revoked.txt"

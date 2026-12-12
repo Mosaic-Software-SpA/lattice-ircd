@@ -22,6 +22,9 @@ pub type ConnId = u64;
 /// Identifier for one registered user.
 pub type UserId = u64;
 
+/// Maximum number of close records retained for the runtime to log.
+const MAX_CLOSED_CONNECTIONS: usize = 1024;
+
 /// Registration phase of a connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionPhase {
@@ -31,6 +34,73 @@ pub enum ConnectionPhase {
     Registered,
     /// The server intends to close this connection after flushing.
     Closing,
+}
+
+/// Machine-readable reason a connection is closed.
+///
+/// User-supplied text, such as the message on `QUIT`, is deliberately never
+/// used here so message bodies cannot leak into logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseReason {
+    /// No NICK/USER pair arrived within the registration timeout.
+    RegistrationTimeout,
+    /// No PONG arrived within the ping timeout.
+    PingTimeout,
+    /// The outbound send queue stayed full, so the peer cannot keep up.
+    SendQueueOverflow,
+    /// The server password did not verify.
+    AuthenticationFailed,
+    /// A new session presented the same client-certificate fingerprint.
+    SessionReplaced,
+    /// The client sent QUIT.
+    ClientQuit,
+    /// An operator removed the user with KILL.
+    Killed,
+    /// The transport closed without a protocol-level reason.
+    TransportClosed,
+    /// The state machine requested closure without a more specific reason.
+    Requested,
+}
+
+impl CloseReason {
+    /// Short lowercase text used in structured logs.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RegistrationTimeout => "registration timeout",
+            Self::PingTimeout => "ping timeout",
+            Self::SendQueueOverflow => "send queue overflow",
+            Self::AuthenticationFailed => "authentication failed",
+            Self::SessionReplaced => "session replaced",
+            Self::ClientQuit => "client quit",
+            Self::Killed => "killed",
+            Self::TransportClosed => "transport closed",
+            Self::Requested => "requested",
+        }
+    }
+}
+
+/// Why a completed transport connection was refused admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionRefusal {
+    /// The connection identifier is already present.
+    DuplicateConnection,
+    /// An access mask denies the peer address.
+    AccessDenied,
+    /// The per-address connection cap is reached.
+    TooManyConnections,
+}
+
+impl AdmissionRefusal {
+    /// Short lowercase text used in structured logs.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DuplicateConnection => "duplicate connection",
+            Self::AccessDenied => "access denied",
+            Self::TooManyConnections => "too many connections",
+        }
+    }
 }
 
 /// Namespace of a temporarily unavailable name.
@@ -83,6 +153,8 @@ pub struct ConnectionState {
     pub ping_sent_at: Option<u64>,
     /// Set when the runtime must close the connection.
     pub close_requested: bool,
+    /// Machine-readable reason for the close, when one is known.
+    pub close_reason: Option<CloseReason>,
     /// Flood-control bucket.
     pub flood: FloodBucket,
 }
@@ -99,6 +171,7 @@ impl fmt::Debug for ConnectionState {
             .field("pending_nick", &self.pending_nick)
             .field("user_id", &self.user_id)
             .field("close_requested", &self.close_requested)
+            .field("close_reason", &self.close_reason)
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
             .finish()
     }
@@ -378,6 +451,17 @@ pub struct Outbound {
     pub line: Vec<u8>,
 }
 
+/// A connection removed from the state, retained until the runtime logs it.
+#[derive(Debug, Clone)]
+pub struct ClosedConnection {
+    /// Connection identifier.
+    pub conn: ConnId,
+    /// Peer address, captured before the connection state is dropped.
+    pub peer_host: String,
+    /// Machine-readable reason for the close.
+    pub reason: CloseReason,
+}
+
 /// Side effect the runtime must perform after a command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -408,6 +492,7 @@ pub struct ServerState {
     pub(crate) actions: Vec<Action>,
     pub(crate) oper_backoff: HashMap<String, u64>,
     pub(crate) oper_failures: HashMap<String, u32>,
+    pub(crate) closed: VecDeque<ClosedConnection>,
 }
 
 impl fmt::Debug for ServerState {
@@ -448,6 +533,7 @@ impl ServerState {
             actions: Vec::new(),
             oper_backoff: HashMap::new(),
             oper_failures: HashMap::new(),
+            closed: VecDeque::new(),
         })
     }
 
@@ -503,6 +589,11 @@ impl ServerState {
         std::mem::take(&mut self.actions)
     }
 
+    /// Drain connections removed since the last call, for runtime logging.
+    pub fn take_closed(&mut self) -> Vec<ClosedConnection> {
+        self.closed.drain(..).collect()
+    }
+
     /// Whether the runtime must close a connection.
     #[must_use]
     pub fn should_close(&self, conn: ConnId) -> bool {
@@ -539,8 +630,13 @@ impl ServerState {
 
     /// Accept a connection after applying access control and per-IP caps.
     ///
-    /// Returns `false` when the connection is refused; a raw `ERROR` line is
-    /// queued for the peer in that case.
+    /// Access and per-address cap refusals queue a raw `ERROR` line for the
+    /// peer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal reason when the identifier already exists, an
+    /// access mask denies the peer, or the per-address cap is reached.
     pub fn connect(
         &mut self,
         conn: ConnId,
@@ -548,13 +644,13 @@ impl ServerState {
         tls: bool,
         fingerprint: Option<[u8; 32]>,
         now: u64,
-    ) -> bool {
+    ) -> Result<(), AdmissionRefusal> {
         if self.connections.contains_key(&conn) {
-            return false;
+            return Err(AdmissionRefusal::DuplicateConnection);
         }
         if self.is_access_denied(peer_host) {
             self.raw_error(conn, "You are banned from this server");
-            return false;
+            return Err(AdmissionRefusal::AccessDenied);
         }
         let same_host = self
             .connections
@@ -563,7 +659,7 @@ impl ServerState {
             .count();
         if same_host >= self.config.access.max_connections_per_ip {
             self.raw_error(conn, "Too many connections from your host");
-            return false;
+            return Err(AdmissionRefusal::TooManyConnections);
         }
         self.connections.insert(
             conn,
@@ -586,6 +682,7 @@ impl ServerState {
                 last_activity: now,
                 ping_sent_at: None,
                 close_requested: false,
+                close_reason: None,
                 flood: FloodBucket::new(
                     self.config.flood.rate_per_second,
                     self.config.flood.burst,
@@ -593,7 +690,7 @@ impl ServerState {
                 ),
             },
         );
-        true
+        Ok(())
     }
 
     fn is_access_denied(&self, host: &str) -> bool {
@@ -703,12 +800,68 @@ impl ServerState {
         self.send_to_conn(conn, &message);
     }
 
-    /// Mark a connection for closure.
-    pub fn request_close(&mut self, conn: ConnId) {
+    /// Mark a connection for closure, recording why.
+    pub fn request_close(&mut self, conn: ConnId, reason: CloseReason) {
         if let Some(connection) = self.connections.get_mut(&conn) {
             connection.phase = ConnectionPhase::Closing;
             connection.close_requested = true;
+            connection.close_reason.get_or_insert(reason);
         }
+    }
+
+    /// Record a close reason without requesting closure.
+    pub fn note_close_reason(&mut self, conn: ConnId, reason: CloseReason) {
+        if let Some(connection) = self.connections.get_mut(&conn) {
+            connection.close_reason.get_or_insert(reason);
+        }
+    }
+
+    /// Whether two connections presented the same client certificate.
+    ///
+    /// Connections without a certificate (the opt-in plaintext listener) never
+    /// share an identity.
+    #[must_use]
+    pub(crate) fn shares_credential(&self, conn: ConnId, other: ConnId) -> bool {
+        let Some(fingerprint) = self
+            .connections
+            .get(&conn)
+            .and_then(|connection| connection.fingerprint)
+        else {
+            return false;
+        };
+        self.connections
+            .get(&other)
+            .is_some_and(|connection| connection.fingerprint == Some(fingerprint))
+    }
+
+    /// Registered connections that presented the same certificate as `conn`.
+    #[must_use]
+    pub(crate) fn credential_siblings(&self, conn: ConnId) -> Vec<ConnId> {
+        let Some(fingerprint) = self
+            .connections
+            .get(&conn)
+            .and_then(|connection| connection.fingerprint)
+        else {
+            return Vec::new();
+        };
+        self.connections
+            .iter()
+            .filter(|(id, connection)| {
+                **id != conn
+                    && connection.user_id.is_some()
+                    && connection.fingerprint == Some(fingerprint)
+            })
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Disconnect a session displaced by a new registration that presented the
+    /// same client certificate.
+    pub(crate) fn replace_session(&mut self, conn: ConnId, now: u64) {
+        let reason = "Connection replaced by a new session";
+        self.raw_error(conn, reason);
+        self.request_close(conn, CloseReason::SessionReplaced);
+        self.disconnect(conn, now, reason);
     }
 
     /// Remove a connection and, if registered, announce QUIT to its channels.
@@ -716,6 +869,14 @@ impl ServerState {
         let Some(connection) = self.connections.remove(&conn) else {
             return;
         };
+        self.closed.push_back(ClosedConnection {
+            conn,
+            peer_host: connection.peer_host.clone(),
+            reason: connection.close_reason.unwrap_or(CloseReason::Requested),
+        });
+        if self.closed.len() > MAX_CLOSED_CONNECTIONS {
+            self.closed.pop_front();
+        }
         let Some(user_id) = connection.user_id else {
             return;
         };
@@ -869,14 +1030,14 @@ impl ServerState {
                 ConnectionPhase::Unregistered => {
                     if now.saturating_sub(connection.last_activity) >= registration_timeout {
                         self.raw_line(conn, b"ERROR :Registration timeout".to_vec());
-                        self.request_close(conn);
+                        self.request_close(conn, CloseReason::RegistrationTimeout);
                     }
                 }
                 ConnectionPhase::Registered => {
                     if let Some(sent_at) = connection.ping_sent_at {
                         if now.saturating_sub(sent_at) >= ping_timeout {
                             self.raw_line(conn, b"ERROR :Ping timeout".to_vec());
-                            self.request_close(conn);
+                            self.request_close(conn, CloseReason::PingTimeout);
                         }
                     } else if now.saturating_sub(connection.last_activity) >= ping_interval {
                         let ping = Message::with_prefix(

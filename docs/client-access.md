@@ -11,6 +11,54 @@ Lattice accepts only:
 A client without all of those cannot complete the handshake. There is no
 plaintext or classical-crypto fallback.
 
+## Recommended: `lattice-client`
+
+`lattice-client` is the supported bridge for IRC clients that cannot negotiate
+post-quantum TLS, and the supported path for automatic renewal. It accepts
+plaintext IRC on `127.0.0.1:6667` only and opens a fresh TLS 1.3
+`X25519MLKEM768` mutual-TLS connection to Lattice for every local client. It
+renews the certificate automatically and atomically swaps it in for new
+connections.
+
+```bash
+lattice-client import \
+  --account alice \
+  --server irc.mosiac.software:6697 \
+  --registrar https://irc.mosiac.software/register \
+  --cert alice.pem --key alice-key.pem --ca ca.pem
+
+lattice-client run
+lattice-client status
+```
+
+`import` verifies that the certificate names the account and contains the
+private key's public key, and installs the directory `0700`, key `0600`, and
+certificate/CA `0644`. `run` refuses a non-loopback listener. At ten days
+remaining (checked every six hours) it signs a renewal challenge with the
+current key, verifies the returned certificate against the pinned CA and the
+local public key, and replaces the certificate atomically. Existing IRC
+sessions continue on the old certificate until reconnect.
+
+Browser-issued keys are seed-format PKCS#8 and are signed in-process without
+OpenSSL. If you imported a legacy OpenSSL expanded key on OpenBSD, set
+`openssl = "/usr/local/bin/eopenssl35"` in `client.toml` (or expose an
+`openssl` shim in `PATH`).
+
+Point Halloy at the bridge:
+
+```toml
+[servers.lattice]
+nickname = "alice"
+server = "127.0.0.1"
+port = 6667
+use_tls = false
+channels = ["#lattice"]
+autoconnect = true
+```
+
+The loopback hop is plaintext but never leaves the machine. Do not bind the
+bridge to a non-loopback address; the client refuses it.
+
 ## Direct connection (PQ-capable clients)
 
 The client's TLS library must support TLS 1.3, `X25519MLKEM768`, and ML-DSA
@@ -28,7 +76,7 @@ lattice-ircd-cert issue-client --dir /path/to/ca --name mynick
 ```
 
 Copy only `mynick.pem`, `mynick-key.pem`, and `ca.pem` to the client host. The
-CA private key stays offline.
+CA private key stays with the signer/CA host and is never placed on a client.
 
 Smoke-test the connection before configuring the client:
 
@@ -45,7 +93,7 @@ A successful handshake prints `Verification: OK` and
 `Negotiated TLS1.3 group: X25519MLKEM768`. Configure the client to use TLS with
 the same certificate, key, CA, and server name.
 
-## Loopback bridge for clients without PQ TLS
+## Legacy manual bridge for clients without PQ TLS
 
 Some clients cannot negotiate post-quantum TLS yet. Halloy 2026.10, for
 example, pins rustls with the `ring` provider, which supports neither
@@ -182,13 +230,18 @@ fail the handshake even with the correct certificate paths.
 
 ## Security notes
 
+- One live session per client certificate. Registering again with a certificate
+  that already owns a registered session disconnects the older session with
+  `ERROR :Connection replaced by a new session`. Issue a separate certificate
+  per device; sharing one certificate makes the devices displace each other.
 - The bridge listener must remain bound to `127.0.0.1`. Binding it to
   `0.0.0.0` exposes a plaintext credential-bearing endpoint to the network.
 - Any process running as the same local user can connect to the bridge and use
   the client certificate. Use a dedicated client certificate, not a shared or
   server credential, and do not run the bridge on a multi-user host.
-- The CA private key must never be placed on the client or server. The client
-  needs only its own certificate/key and `ca.pem`.
+- The CA private key must never be placed on the IRC server or the client. The
+  optional registration signer holds it in a separate, networkless process; the
+  client needs only its own certificate/key and `ca.pem`.
 - The bridge is a client-side adapter, not a TLS-terminating proxy in front of
   the server. The server always sees a PQ mutual-TLS connection.
 - Remove the bridge and use a native client configuration once the client's TLS

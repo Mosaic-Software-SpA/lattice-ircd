@@ -1,0 +1,61 @@
+[Unit]
+Description=Lattice certificate signer (isolated CA)
+Documentation=file:/usr/share/doc/lattice-ircd/docs/registration.md
+After=local-fs.target
+ConditionPathExists=/etc/lattice-registrar/signer.toml
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=lattice-signer
+Group=lattice-registrar
+ExecStart=/usr/local/bin/lattice-signer --config /etc/lattice-registrar/signer.toml serve
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=15s
+KillMode=control-group
+
+Environment="RUST_LOG=registrar=info,warn"
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+# The signer has no network listener. The only socket is the Unix signer
+# socket; AF_UNIX is required for it and for local resolver plumbing.
+PrivateNetwork=true
+RestrictAddressFamilies=AF_UNIX
+
+# State: the account database and the setgid runtime socket directory. The CA
+# directory is writable because OpenSSL maintains ca.srl there; ca-key.pem is
+# still 0600 and owned by this user.
+StateDirectory=lattice-signer
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/lattice-signer /run/lattice-registrar /etc/lattice-signer/ca
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+LimitNOFILE=4096
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target

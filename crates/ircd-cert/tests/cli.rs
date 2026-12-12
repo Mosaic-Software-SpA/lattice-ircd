@@ -198,6 +198,209 @@ fn show_reports_a_lowercase_sha256_fingerprint_in_config_format() {
     );
 }
 
+fn openssl(args: &[&str]) -> Output {
+    Command::new("openssl")
+        .args(args)
+        .output()
+        .expect("openssl must be installed")
+}
+
+fn generate_public_key(dir: &Path, algorithm: &str) -> std::path::PathBuf {
+    let key = dir.join("external-key.pem");
+    let public = dir.join("external-pub.pem");
+    let generated = openssl(&[
+        "genpkey",
+        "-algorithm",
+        algorithm,
+        "-out",
+        key.to_str().unwrap(),
+    ]);
+    assert!(generated.status.success(), "{}", stderr_of(&generated));
+    let extracted = openssl(&[
+        "pkey",
+        "-in",
+        key.to_str().unwrap(),
+        "-pubout",
+        "-out",
+        public.to_str().unwrap(),
+    ]);
+    assert!(extracted.status.success(), "{}", stderr_of(&extracted));
+    public
+}
+
+fn normalized_pem(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+#[test]
+fn signing_a_client_certificate_for_an_external_mldsa65_public_key_produces_a_usable_credential() {
+    if !require_mldsa() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    assert!(
+        cert_tool(&["init-ca", "--dir", path, "--name", "Test CA"])
+            .status
+            .success()
+    );
+    let public = generate_public_key(dir.path(), "ML-DSA-65");
+
+    let out = cert_tool(&[
+        "sign-public-key",
+        "--dir",
+        path,
+        "--name",
+        "alice",
+        "--pubkey",
+        public.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+
+    let cert = dir.path().join("alice.pem");
+    assert!(cert.exists(), "the certificate must be written");
+    assert!(
+        !dir.path().join("alice-key.pem").exists(),
+        "signing an external key must never create a private key"
+    );
+
+    let text = openssl_text(&cert);
+    assert!(text.contains("Signature Algorithm: ML-DSA-65"));
+    assert!(text.contains("Public Key Algorithm: ML-DSA-65"));
+    assert!(text.contains("TLS Web Client Authentication"));
+    assert!(text.contains("Issuer: CN=Test CA"));
+    assert!(text.contains("Subject: CN=alice"));
+
+    let verified = openssl(&[
+        "verify",
+        "-CAfile",
+        dir.path().join("ca.pem").to_str().unwrap(),
+        "-purpose",
+        "sslclient",
+        cert.to_str().unwrap(),
+    ]);
+    assert!(verified.status.success(), "{}", stderr_of(&verified));
+
+    let embedded = openssl(&["x509", "-in", cert.to_str().unwrap(), "-pubkey", "-noout"]);
+    assert!(embedded.status.success(), "{}", stderr_of(&embedded));
+    assert_eq!(
+        normalized_pem(&String::from_utf8_lossy(&embedded.stdout)),
+        normalized_pem(&fs::read_to_string(&public).unwrap()),
+        "the certificate must carry exactly the supplied public key"
+    );
+}
+
+#[test]
+fn signing_an_external_public_key_refuses_a_key_that_is_not_mldsa65() {
+    if !require_mldsa() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    assert!(
+        cert_tool(&["init-ca", "--dir", path, "--name", "Test CA"])
+            .status
+            .success()
+    );
+    let public = generate_public_key(dir.path(), "RSA");
+
+    let out = cert_tool(&[
+        "sign-public-key",
+        "--dir",
+        path,
+        "--name",
+        "alice",
+        "--pubkey",
+        public.to_str().unwrap(),
+    ]);
+    assert!(!out.status.success(), "a classical key must be refused");
+    assert!(
+        stderr_of(&out).contains("ML-DSA-65"),
+        "the error must name the required algorithm: {}",
+        stderr_of(&out)
+    );
+    assert!(!dir.path().join("alice.pem").exists());
+}
+
+#[test]
+fn signing_an_external_public_key_refuses_to_overwrite_an_existing_certificate() {
+    if !require_mldsa() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    assert!(
+        cert_tool(&["init-ca", "--dir", path, "--name", "Test CA"])
+            .status
+            .success()
+    );
+    assert!(
+        cert_tool(&["issue-client", "--dir", path, "--name", "alice"])
+            .status
+            .success()
+    );
+    let public = generate_public_key(dir.path(), "ML-DSA-65");
+
+    let out = cert_tool(&[
+        "sign-public-key",
+        "--dir",
+        path,
+        "--name",
+        "alice",
+        "--pubkey",
+        public.to_str().unwrap(),
+    ]);
+    assert!(!out.status.success(), "silent replacement is a hazard");
+}
+
+#[test]
+fn signing_an_external_public_key_rejects_an_identity_that_could_inject_a_subject_field() {
+    if !require_mldsa() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    assert!(
+        cert_tool(&["init-ca", "--dir", path, "--name", "Test CA"])
+            .status
+            .success()
+    );
+    let public = generate_public_key(dir.path(), "ML-DSA-65");
+
+    let out = cert_tool(&[
+        "sign-public-key",
+        "--dir",
+        path,
+        "--name",
+        "../../evil/CN=attacker",
+        "--pubkey",
+        public.to_str().unwrap(),
+    ]);
+    assert!(!out.status.success());
+    assert!(!dir.path().join("evil").exists());
+}
+
+#[test]
+fn signing_an_external_public_key_requires_the_ca_directory() {
+    if !require_mldsa() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let public = generate_public_key(dir.path(), "ML-DSA-65");
+
+    let out = cert_tool(&[
+        "sign-public-key",
+        "--dir",
+        dir.path().to_str().unwrap(),
+        "--name",
+        "alice",
+        "--pubkey",
+        public.to_str().unwrap(),
+    ]);
+    assert!(!out.status.success());
+    assert!(stderr_of(&out).contains("ca.pem"));
+}
+
 #[test]
 fn rejects_names_that_could_inject_subject_fields() {
     let dir = tempfile::tempdir().unwrap();
