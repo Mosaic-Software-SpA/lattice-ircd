@@ -48,3 +48,8 @@ min_challenge_age_seconds = 2
 # server's [tls] revocation_file here and run the operator REHASH command after
 # revoking.
 revocation_file = "/etc/lattice-ircd/revoked.txt"
+
+# `import-account` refuses a revoked account. Set this to true only while you
+# deliberately make one active again, using a newly issued certificate: the
+# revoked certificates stay in the revocation file.
+allow_revoked_import = false
