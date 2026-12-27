@@ -403,18 +403,68 @@ fn signing_an_external_public_key_requires_the_ca_directory() {
 
 #[test]
 fn rejects_names_that_could_inject_subject_fields() {
+    if !require_mldsa() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_str().unwrap();
+    // A real CA is present, so the only thing that can refuse these commands
+    // is the identity check itself.
+    assert!(
+        cert_tool(&["init-ca", "--dir", path, "--name", "Test CA"])
+            .status
+            .success()
+    );
+    let before: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
 
-    let out = cert_tool(&[
-        "issue-server",
-        "--dir",
-        path,
-        "--name",
+    for name in [
         "../../evil/CN=attacker",
-    ]);
-    assert!(!out.status.success(), "path traversal must be refused");
+        "alice/CN=admin",
+        "alice,O=Evil",
+        "-out",
+        ".hidden",
+        "",
+    ] {
+        for command in ["issue-server", "issue-client"] {
+            let argument = format!("--name={name}");
+            let out = cert_tool(&[command, "--dir", path, &argument]);
+            assert!(!out.status.success(), "{command} accepted {name:?}");
+            assert!(
+                stderr_of(&out).contains("identity"),
+                "{command} {name:?} failed for another reason: {}",
+                stderr_of(&out)
+            );
+        }
+    }
     assert!(!dir.path().join("evil").exists());
+    let after: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        before.len(),
+        after.len(),
+        "a refused name left files behind"
+    );
+}
+
+#[test]
+fn a_well_formed_name_is_still_issued_after_refusals() {
+    if !require_mldsa() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    assert!(
+        cert_tool(&["init-ca", "--dir", path, "--name", "Test CA"])
+            .status
+            .success()
+    );
+    let out = cert_tool(&["issue-client", "--dir", path, "--name", "alice.dev_1-x"]);
+    assert!(out.status.success(), "{}", stderr_of(&out));
 }
 
 #[test]
@@ -433,5 +483,90 @@ fn refuses_to_overwrite_an_existing_ca() {
     assert!(
         !second.status.success(),
         "silently replacing a trust anchor is a security hazard"
+    );
+}
+
+#[test]
+fn a_failed_issuance_leaves_no_key_behind_and_can_be_retried() {
+    if !require_mldsa() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    assert!(
+        cert_tool(&["init-ca", "--dir", path, "--name", "Test CA"])
+            .status
+            .success()
+    );
+    // Break the CA key so the key and request are created but signing fails.
+    let ca_key = dir.path().join("ca-key.pem");
+    let good_key = std::fs::read(&ca_key).unwrap();
+    std::fs::write(&ca_key, b"not a key").unwrap();
+
+    for (command, name, stem) in [
+        ("issue-client", "alice", "alice"),
+        ("issue-server", "irc.example.org", "server"),
+    ] {
+        let out = cert_tool(&[command, "--dir", path, "--name", name]);
+        assert!(
+            !out.status.success(),
+            "{command} succeeded with a broken CA key"
+        );
+        for suffix in ["-key.pem", ".pem", ".csr", ".ext"] {
+            let leftover = dir.path().join(format!("{stem}{suffix}"));
+            assert!(!leftover.exists(), "{} was left behind", leftover.display());
+        }
+    }
+
+    // With the CA repaired the same names can be issued: nothing blocks a retry.
+    std::fs::write(&ca_key, good_key).unwrap();
+    for (command, name) in [
+        ("issue-client", "alice"),
+        ("issue-server", "irc.example.org"),
+    ] {
+        let out = cert_tool(&[command, "--dir", path, "--name", name]);
+        assert!(out.status.success(), "{}", stderr_of(&out));
+    }
+    // And an existing credential is still never overwritten.
+    let out = cert_tool(&["issue-client", "--dir", path, "--name", "alice"]);
+    assert!(!out.status.success());
+    assert!(dir.path().join("alice-key.pem").exists());
+}
+
+#[test]
+fn certificates_issued_at_the_same_time_never_share_a_serial_number() {
+    if !require_mldsa() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    assert!(
+        cert_tool(&["init-ca", "--dir", path, "--name", "Test CA"])
+            .status
+            .success()
+    );
+    std::thread::scope(|scope| {
+        for index in 0..12 {
+            scope.spawn(move || {
+                let name = format!("client{index}");
+                let out = cert_tool(&["issue-client", "--dir", path, "--name", &name]);
+                assert!(out.status.success(), "{}", stderr_of(&out));
+            });
+        }
+    });
+    let serials: std::collections::BTreeSet<String> = (0..12)
+        .map(|index| {
+            let out = std::process::Command::new("openssl")
+                .args(["x509", "-noout", "-serial", "-in"])
+                .arg(dir.path().join(format!("client{index}.pem")))
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        })
+        .collect();
+    assert_eq!(serials.len(), 12, "{serials:?}");
+    assert!(
+        !dir.path().join("ca.srl").exists(),
+        "issuance must not depend on a shared serial file"
     );
 }
