@@ -95,10 +95,13 @@ impl RateLimiter {
         self.hash_ip(tag, subnet(address))
     }
 
-    /// Count one event against every key.
+    /// Count one event against every key, or none of them.
     ///
-    /// Returns `false` when any key is already at its limit. Counters are
-    /// incremented even for rejected attempts so retries cannot evade limits.
+    /// Returns `false` when any key is already at its limit. A rejected
+    /// attempt changes no counter: a caller that has exhausted its own per-IP
+    /// allowance must not be able to spend the shared subnet or global budget
+    /// on other callers' behalf, and rejected requests must not add rows.
+    /// Windows are fixed, so retrying cannot evade a limit that is reached.
     ///
     /// # Errors
     ///
@@ -114,6 +117,7 @@ impl RateLimiter {
                 params![now - 172_800],
             )
             .context("cannot expire rate-limit rows")?;
+        let mut windows = Vec::with_capacity(keys.len());
         let mut allowed = true;
         for key in keys {
             if key.window_seconds <= 0 || key.limit <= 0 {
@@ -132,13 +136,18 @@ impl RateLimiter {
             if count >= key.limit {
                 allowed = false;
             }
-            transaction
-                .execute(
-                    "INSERT INTO limits (key, window_start, count) VALUES (?1, ?2, 1) \
-                     ON CONFLICT(key, window_start) DO UPDATE SET count = count + 1",
-                    params![key.name, window_start],
-                )
-                .context("cannot update the rate-limit counter")?;
+            windows.push(window_start);
+        }
+        if allowed {
+            for (key, window_start) in keys.iter().zip(windows) {
+                transaction
+                    .execute(
+                        "INSERT INTO limits (key, window_start, count) VALUES (?1, ?2, 1) \
+                         ON CONFLICT(key, window_start) DO UPDATE SET count = count + 1",
+                        params![key.name, window_start],
+                    )
+                    .context("cannot update the rate-limit counter")?;
+            }
         }
         transaction
             .commit()
@@ -189,6 +198,61 @@ mod tests {
         assert!(limiter.allow(std::slice::from_ref(&key), 100).unwrap());
         assert!(limiter.allow(std::slice::from_ref(&key), 101).unwrap());
         assert!(!limiter.allow(&[key], 102).unwrap());
+    }
+
+    fn key(name: &str, limit: i64) -> LimitKey {
+        LimitKey {
+            name: name.to_owned(),
+            limit,
+            window_seconds: 3600,
+        }
+    }
+
+    #[test]
+    fn a_caller_over_its_own_limit_cannot_spend_the_shared_global_budget() {
+        let (_directory, limiter) = limiter();
+        let attacker = [key("ip:attacker", 2), key("global", 5)];
+        for now in 0..50 {
+            let _ = limiter.allow(&attacker, now).unwrap();
+        }
+        // The attacker used its 2 slots; 3 of the 5 global slots must remain
+        // for everyone else no matter how many rejected retries it sent.
+        let victim = [key("ip:victim", 10), key("global", 5)];
+        assert!(limiter.allow(&victim, 60).unwrap());
+        assert!(limiter.allow(&victim, 61).unwrap());
+        assert!(limiter.allow(&victim, 62).unwrap());
+        assert!(!limiter.allow(&victim, 63).unwrap());
+    }
+
+    #[test]
+    fn a_rejected_attempt_adds_no_rows_for_its_other_keys() {
+        let (_directory, limiter) = limiter();
+        assert!(limiter.allow(&[key("global", 1)], 0).unwrap());
+        for index in 0..20 {
+            let keys = [key(&format!("ip:{index}"), 5), key("global", 1)];
+            assert!(!limiter.allow(&keys, 1).unwrap());
+        }
+        let rows: i64 = limiter
+            .connect()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM limits", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    #[test]
+    fn an_invalid_key_is_an_error_not_an_allowance() {
+        let (_directory, limiter) = limiter();
+        assert!(limiter.allow(&[key("zero", 0)], 0).is_err());
+        let mut negative_window = key("window", 1);
+        negative_window.window_seconds = 0;
+        assert!(limiter.allow(&[negative_window], 0).is_err());
+    }
+
+    #[test]
+    fn a_short_salt_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        assert!(RateLimiter::open(&directory.path().join("limits.db"), vec![1_u8; 31]).is_err());
     }
 
     #[test]

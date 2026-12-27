@@ -16,7 +16,7 @@ use tracing::{error, info, warn};
 
 use crate::challenge;
 use crate::config::SignerConfig;
-use crate::db::{Account, Challenge, ReserveOutcome, SignerDb, unix_now};
+use crate::db::{self, Account, Challenge, ReserveOutcome, SignerDb, unix_now};
 use crate::issuer::{CertToolIssuer, CertificateIssuer};
 use crate::protocol::{
     self, ChallengeResponse, ErrorCode, IssuedCertificate, PublicKey, Purpose, RegisterRequest,
@@ -25,6 +25,9 @@ use crate::protocol::{
 
 const MAX_REQUEST_BYTES: usize = 131_072;
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(15);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+/// Minimum time between retention purges.
+const PURGE_INTERVAL_S: i64 = 3_600;
 
 /// A signer-side failure with a safe public message.
 #[derive(Debug, Clone)]
@@ -77,6 +80,21 @@ pub struct Signer {
     config: SignerConfig,
     db: SignerDb,
     issuer: Arc<dyn CertificateIssuer>,
+    /// Serialises every check-issue-record sequence. Without it two requests
+    /// for one account both pass the renewal-interval check before either is
+    /// recorded, and parallel `openssl` runs share the CA serial file.
+    issuance: std::sync::Mutex<()>,
+    /// When the retention purge last ran, as a Unix timestamp.
+    last_purge: std::sync::atomic::AtomicI64,
+}
+
+/// The outcome of revoking an account.
+#[derive(Debug, Clone)]
+pub struct Revocation {
+    /// The revoked account.
+    pub account: Account,
+    /// Every unexpired certificate fingerprint that was denylisted.
+    pub fingerprints: Vec<String>,
 }
 
 impl std::fmt::Debug for Signer {
@@ -100,7 +118,13 @@ impl Signer {
         config.validate()?;
         let db = SignerDb::open(&config.database)?;
         let issuer = Arc::new(CertToolIssuer::new(&config));
-        Ok(Self { config, db, issuer })
+        Ok(Self {
+            config,
+            db,
+            issuer,
+            issuance: std::sync::Mutex::new(()),
+            last_purge: std::sync::atomic::AtomicI64::new(i64::MIN),
+        })
     }
 
     /// Open with a custom issuer; used by tests.
@@ -115,12 +139,19 @@ impl Signer {
     ) -> Result<Self> {
         config.validate()?;
         let db = SignerDb::open(&config.database)?;
-        Ok(Self { config, db, issuer })
+        Ok(Self {
+            config,
+            db,
+            issuer,
+            issuance: std::sync::Mutex::new(()),
+            last_purge: std::sync::atomic::AtomicI64::new(i64::MIN),
+        })
     }
 
     /// Handle one signer request.
     #[must_use]
     pub fn handle(&self, request: SignerRequest) -> SignerResponse {
+        self.purge_if_due(unix_now());
         let result = match request {
             SignerRequest::Challenge { account, purpose } => self
                 .challenge(&account, purpose)
@@ -174,12 +205,7 @@ impl Signer {
                 if protocol::is_reserved(account) {
                     return Err(SignerError::conflict("that account name is unavailable"));
                 }
-                if self
-                    .db
-                    .account(account)
-                    .map_err(SignerError::internal)?
-                    .is_some()
-                {
+                if self.db.name_taken(account).map_err(SignerError::internal)? {
                     return Err(SignerError::conflict("that account name is unavailable"));
                 }
             }
@@ -209,9 +235,7 @@ impl Signer {
         };
         self.db.insert_challenge(&challenge).map_err(|error| {
             let message = error.to_string();
-            if message.contains("too many outstanding") {
-                SignerError::rate_limited("too many pending challenges")
-            } else if message.contains("challenge store is full") {
+            if message.contains("challenge store is full") {
                 SignerError {
                     code: ErrorCode::Unavailable,
                     message: "the challenge store is busy".to_owned(),
@@ -263,6 +287,7 @@ impl Signer {
         protocol::verify_possession(&public_key.raw, message.as_bytes(), &signature)
             .map_err(|_| SignerError::bad_request("possession proof is invalid"))?;
 
+        let _issuing = self.lock_issuance()?;
         if !self
             .db
             .consume_challenge(&request.nonce, now)
@@ -323,6 +348,7 @@ impl Signer {
             .map_err(|error| SignerError::bad_request(error.to_string()))?;
         let signature = protocol::parse_signature(&request.signature)
             .map_err(|_| SignerError::bad_request("signature is invalid"))?;
+        let _issuing = self.lock_issuance()?;
         let account = self
             .db
             .account(&request.account)
@@ -391,18 +417,75 @@ impl Signer {
         Ok(challenge)
     }
 
-    /// Revoke an account and append its fingerprint to the revocation file.
+    /// Delete metadata past its retention period, at most once per
+    /// [`PURGE_INTERVAL_S`]. A failure is logged and retried next interval:
+    /// retention must never stop the signer from answering.
+    fn purge_if_due(&self, now: i64) {
+        use std::sync::atomic::Ordering;
+
+        let last = self.last_purge.load(Ordering::Acquire);
+        if now.saturating_sub(last) < PURGE_INTERVAL_S
+            || self
+                .last_purge
+                .compare_exchange(last, now, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return;
+        }
+        match self.db.purge_expired(now) {
+            Ok(purged) if purged != db::Purged::default() => info!(
+                accounts = purged.accounts,
+                pending = purged.pending,
+                certificates = purged.certificates,
+                "purged metadata past its retention period"
+            ),
+            Ok(_) => {}
+            Err(error) => warn!(error = %error, "the retention purge failed"),
+        }
+    }
+
+    fn lock_issuance(&self) -> Result<std::sync::MutexGuard<'_, ()>, SignerError> {
+        self.issuance
+            .lock()
+            .map_err(|_| SignerError::internal(anyhow::anyhow!("the issuance lock is poisoned")))
+    }
+
+    /// Revoke an account and denylist every unexpired certificate it holds.
+    ///
+    /// Renewal replaces the fingerprint stored on the account, but the
+    /// previous certificate stays valid until it expires, so all unexpired
+    /// fingerprints are written. The revocation file is updated before the
+    /// account is marked revoked: if the file cannot be written the account
+    /// stays as it was and the command can be repeated. Repeating it for an
+    /// already-revoked account re-adds any missing fingerprint.
     ///
     /// # Errors
     ///
-    /// Returns an error when the account is missing or the file cannot be
-    /// updated.
-    pub fn revoke(&self, account: &str) -> Result<Account> {
-        let revoked = self.db.revoke(account)?;
-        if let Some(path) = &self.config.revocation_file {
-            append_revocation(path, &revoked.cert_fingerprint)?;
+    /// Returns an error when no issued account has that name or the file or
+    /// database cannot be updated.
+    pub fn revoke(&self, account: &str) -> Result<Revocation> {
+        let _issuing = self
+            .issuance
+            .lock()
+            .map_err(|_| anyhow::anyhow!("the issuance lock is poisoned"))?;
+        let current = self
+            .db
+            .account(account)?
+            .filter(|row| row.status != "pending")
+            .with_context(|| format!("no account named {account}"))?;
+        let mut fingerprints = self.db.unexpired_fingerprints(account, unix_now())?;
+        if !current.cert_fingerprint.is_empty() && !fingerprints.contains(&current.cert_fingerprint)
+        {
+            fingerprints.push(current.cert_fingerprint.clone());
         }
-        Ok(revoked)
+        if let Some(path) = &self.config.revocation_file {
+            append_revocations(path, &fingerprints)?;
+        }
+        let account = self.db.revoke(account)?;
+        Ok(Revocation {
+            account,
+            fingerprints,
+        })
     }
 
     /// Import an existing certificate for an administrative account.
@@ -500,8 +583,28 @@ fn public_key_from_account(account: &Account) -> Result<PublicKey> {
     Ok(public_key)
 }
 
-fn append_revocation(path: &Path, fingerprint: &str) -> Result<()> {
+/// Append the fingerprints that the revocation file does not already list.
+fn append_revocations(path: &Path, fingerprints: &[String]) -> Result<()> {
     use std::io::Write as _;
+
+    let existing = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot read {}", path.display()));
+        }
+    };
+    let missing: Vec<&String> = fingerprints
+        .iter()
+        .filter(|fingerprint| {
+            !existing
+                .lines()
+                .any(|line| line.trim() == fingerprint.as_str())
+        })
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
 
     let mut options = fs::OpenOptions::new();
     options.create(true).append(true);
@@ -513,7 +616,16 @@ fn append_revocation(path: &Path, fingerprint: &str) -> Result<()> {
     let mut file = options
         .open(path)
         .with_context(|| format!("cannot open {}", path.display()))?;
-    writeln!(file, "{fingerprint}").with_context(|| format!("cannot update {}", path.display()))?;
+    let mut block = String::new();
+    if !existing.is_empty() && !existing.ends_with('\n') {
+        block.push('\n');
+    }
+    for fingerprint in missing {
+        block.push_str(fingerprint);
+        block.push('\n');
+    }
+    file.write_all(block.as_bytes())
+        .with_context(|| format!("cannot update {}", path.display()))?;
     file.sync_all()
         .with_context(|| format!("cannot sync {}", path.display()))?;
     Ok(())
@@ -523,8 +635,8 @@ fn append_revocation(path: &Path, fingerprint: &str) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Returns an error when the socket cannot be bound, the database cannot be
-/// opened, or accepting a connection fails.
+/// Returns an error when the socket cannot be bound or the database cannot be
+/// opened.
 pub async fn serve(config: SignerConfig) -> Result<()> {
     let signer = Arc::new(Signer::open(config.clone())?);
     prepare_socket(&config.socket)?;
@@ -534,10 +646,16 @@ pub async fn serve(config: SignerConfig) -> Result<()> {
         .with_context(|| format!("cannot restrict {}", config.socket.display()))?;
     info!(socket = %config.socket.display(), "signer listening");
     loop {
-        let (stream, _) = listener
-            .accept()
-            .await
-            .context("cannot accept a signer connection")?;
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(error) => {
+                // Typically descriptor exhaustion. Exiting here would take
+                // issuance and renewal down until an operator intervened.
+                warn!(error = %error, "cannot accept a signer connection");
+                tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                continue;
+            }
+        };
         let signer = Arc::clone(&signer);
         tokio::spawn(async move {
             if let Err(error) = handle_connection(stream, signer).await {
@@ -744,14 +862,81 @@ mod tests {
         (request, public, key)
     }
 
+    fn expired_portal_account(signer: &Signer, name: &str, expired_for: i64) {
+        let now = unix_now();
+        signer
+            .db
+            .reserve_pending(name, &[1], "h", now, 1_000)
+            .unwrap();
+        signer
+            .db
+            .activate(name, "sha256:old", now - expired_for, now)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_name_is_registrable_again_thirty_days_after_its_certificate_expired() {
+        let directory = tempfile::tempdir().unwrap();
+        let signer =
+            Signer::open_with_issuer(config(directory.path()), Arc::new(FakeIssuer)).unwrap();
+        expired_portal_account(&signer, "alice", db::RETENTION_AFTER_EXPIRY_S + 60);
+
+        let (request, _public, _key) = register_request(directory.path(), &signer);
+        assert!(matches!(
+            signer.handle(SignerRequest::register(&request)),
+            SignerResponse::Issued { .. }
+        ));
+    }
+
+    #[test]
+    fn a_name_inside_the_retention_period_stays_taken() {
+        let directory = tempfile::tempdir().unwrap();
+        let signer =
+            Signer::open_with_issuer(config(directory.path()), Arc::new(FakeIssuer)).unwrap();
+        expired_portal_account(&signer, "alice", db::RETENTION_AFTER_EXPIRY_S - 3_600);
+
+        // The name is refused as early as the challenge.
+        assert!(matches!(
+            signer.handle(SignerRequest::Challenge {
+                account: "alice".to_owned(),
+                purpose: Purpose::Register,
+            }),
+            SignerResponse::Error {
+                code: ErrorCode::Conflict,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn the_retention_purge_runs_at_most_once_per_interval() {
+        let directory = tempfile::tempdir().unwrap();
+        let signer =
+            Signer::open_with_issuer(config(directory.path()), Arc::new(FakeIssuer)).unwrap();
+        signer.purge_if_due(10_000_000);
+        expired_portal_account(&signer, "alice", db::RETENTION_AFTER_EXPIRY_S + 60);
+        // Inside the interval nothing is deleted; after it the account goes.
+        signer.purge_if_due(10_000_000 + PURGE_INTERVAL_S - 1);
+        assert!(signer.db.account("alice").unwrap().is_some());
+        signer.purge_if_due(unix_now() + PURGE_INTERVAL_S);
+        assert!(signer.db.account("alice").unwrap().is_none());
+    }
+
     #[test]
     fn registration_requires_a_valid_proof_of_work_and_possession_proof() {
         let directory = tempfile::tempdir().unwrap();
         let signer =
             Signer::open_with_issuer(config(directory.path()), Arc::new(FakeIssuer)).unwrap();
         let (request, _public, _key) = register_request(directory.path(), &signer);
+        // Pick a solution that is known not to meet the difficulty; a fixed
+        // value such as "0" would pass by chance once in 256 runs.
         let mut invalid = request.clone();
-        invalid.pow_solution = "0".to_owned();
+        invalid.pow_solution = (0_u32..)
+            .map(|candidate| format!("{candidate:x}"))
+            .find(|candidate| {
+                !challenge::verify(&request.account, &request.nonce, candidate, 8).unwrap()
+            })
+            .unwrap();
         assert!(matches!(
             signer.handle(SignerRequest::register(&invalid)),
             SignerResponse::Error {
@@ -877,18 +1062,51 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn renewal_is_refused_inside_the_minimum_interval_outside_the_window() {
-        let directory = tempfile::tempdir().unwrap();
-        let signer =
-            Signer::open_with_issuer(config(directory.path()), Arc::new(FakeIssuer)).unwrap();
-        let (request, _public, _key) = register_request(directory.path(), &signer);
-        assert!(matches!(
-            signer.handle(SignerRequest::register(&request)),
-            SignerResponse::Issued { .. }
-        ));
-        // The fake certificate is far from expiry and the account was renewed
-        // moments ago, so a renewal must be refused.
+    /// Issues distinct fingerprints. The first `near_expiry` certificates
+    /// expire inside the renewal window; later ones are far from expiry.
+    struct SequenceIssuer {
+        issued: std::sync::atomic::AtomicU64,
+        near_expiry: u64,
+        delay: Duration,
+    }
+
+    impl SequenceIssuer {
+        fn new(near_expiry: u64) -> Self {
+            Self {
+                issued: std::sync::atomic::AtomicU64::new(0),
+                near_expiry,
+                delay: Duration::ZERO,
+            }
+        }
+    }
+
+    impl CertificateIssuer for SequenceIssuer {
+        fn issue(
+            &self,
+            account: &str,
+            _public_key: &PublicKey,
+            _days: u32,
+        ) -> Result<IssuedCertificate> {
+            std::thread::sleep(self.delay);
+            let index = self
+                .issued
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let lifetime = if index < self.near_expiry { 5 } else { 30 };
+            Ok(IssuedCertificate {
+                account: account.to_owned(),
+                certificate_pem: "cert".to_owned(),
+                ca_pem: "ca".to_owned(),
+                fingerprint: fingerprint(index),
+                expires_at: unix_now() + lifetime * 86_400,
+            })
+        }
+    }
+
+    fn fingerprint(index: u64) -> String {
+        format!("sha256:{index:064x}")
+    }
+
+    fn renew_request(signer: &Signer, key: &SigningKey<MlDsa65>) -> SignerRequest {
         let nonce = match signer.handle(SignerRequest::Challenge {
             account: "alice".to_owned(),
             purpose: Purpose::Renew,
@@ -896,13 +1114,201 @@ mod tests {
             SignerResponse::Challenge { challenge } => challenge.nonce,
             other => panic!("unexpected challenge response: {other:?}"),
         };
+        let message = renewal_message("alice", &nonce);
+        SignerRequest::Renew {
+            account: "alice".to_owned(),
+            nonce,
+            signature: hex::encode(sign_with_key(key, message.as_bytes()).unwrap()),
+        }
+    }
+
+    fn registered(
+        directory: &Path,
+        config: SignerConfig,
+        issuer: SequenceIssuer,
+    ) -> (Signer, SigningKey<MlDsa65>) {
+        let signer = Signer::open_with_issuer(config, Arc::new(issuer)).unwrap();
+        let (request, _public, key) = register_request(directory, &signer);
         assert!(matches!(
-            signer.handle(SignerRequest::Renew {
-                account: "alice".to_owned(),
-                nonce,
-                signature: "00".repeat(protocol::SIGNATURE_LEN),
-            }),
-            SignerResponse::Error { .. }
+            signer.handle(SignerRequest::register(&request)),
+            SignerResponse::Issued { .. }
         ));
+        (signer, key)
+    }
+
+    fn revoked_lines(path: &Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn renewal_is_refused_inside_the_minimum_interval_outside_the_window() {
+        let directory = tempfile::tempdir().unwrap();
+        // The certificate is far from expiry and was issued moments ago.
+        let (signer, key) = registered(
+            directory.path(),
+            config(directory.path()),
+            SequenceIssuer::new(0),
+        );
+        let response = signer.handle(renew_request(&signer, &key));
+        assert!(
+            matches!(
+                response,
+                SignerResponse::Error {
+                    code: ErrorCode::RateLimited,
+                    ..
+                }
+            ),
+            "{response:?}"
+        );
+    }
+
+    #[test]
+    fn renewal_inside_the_window_issues_a_new_certificate() {
+        let directory = tempfile::tempdir().unwrap();
+        let (signer, key) = registered(
+            directory.path(),
+            config(directory.path()),
+            SequenceIssuer::new(1),
+        );
+        assert!(matches!(
+            signer.handle(renew_request(&signer, &key)),
+            SignerResponse::Issued { .. }
+        ));
+    }
+
+    #[test]
+    fn renewal_with_a_signature_from_another_key_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let (signer, _key) = registered(
+            directory.path(),
+            config(directory.path()),
+            SequenceIssuer::new(1),
+        );
+        let other = SigningKey::<MlDsa65>::from_seed(&[99_u8; 32].into());
+        assert!(matches!(
+            signer.handle(renew_request(&signer, &other)),
+            SignerResponse::Error {
+                code: ErrorCode::BadRequest,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn revoking_an_account_denylists_every_unexpired_certificate_it_was_issued() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config(directory.path());
+        let revoked = directory.path().join("revoked.txt");
+        config.revocation_file = Some(revoked.clone());
+        let (signer, key) = registered(directory.path(), config, SequenceIssuer::new(1));
+        assert!(matches!(
+            signer.handle(renew_request(&signer, &key)),
+            SignerResponse::Issued { .. }
+        ));
+
+        signer.revoke("alice").unwrap();
+
+        let lines = revoked_lines(&revoked);
+        assert!(lines.contains(&fingerprint(0)), "{lines:?}");
+        assert!(lines.contains(&fingerprint(1)), "{lines:?}");
+        assert_eq!(signer.list().unwrap()[0].status, "revoked");
+    }
+
+    #[test]
+    fn a_revocation_whose_file_write_failed_leaves_the_account_active_and_can_be_retried() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config(directory.path());
+        let revoked = directory.path().join("revoked.txt");
+        config.revocation_file = Some(revoked.clone());
+        let (signer, _key) = registered(directory.path(), config, SequenceIssuer::new(0));
+
+        // A directory in place of the file makes the append fail.
+        std::fs::create_dir(&revoked).unwrap();
+        assert!(signer.revoke("alice").is_err());
+        assert_eq!(signer.list().unwrap()[0].status, "active");
+
+        std::fs::remove_dir(&revoked).unwrap();
+        signer.revoke("alice").unwrap();
+        assert_eq!(revoked_lines(&revoked), vec![fingerprint(0)]);
+        assert_eq!(signer.list().unwrap()[0].status, "revoked");
+    }
+
+    #[test]
+    fn revoking_twice_is_idempotent_and_repairs_a_truncated_revocation_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config(directory.path());
+        let revoked = directory.path().join("revoked.txt");
+        config.revocation_file = Some(revoked.clone());
+        let (signer, _key) = registered(directory.path(), config, SequenceIssuer::new(0));
+
+        signer.revoke("alice").unwrap();
+        signer.revoke("alice").unwrap();
+        assert_eq!(revoked_lines(&revoked), vec![fingerprint(0)]);
+
+        std::fs::write(&revoked, "# operator comment\n").unwrap();
+        signer.revoke("alice").unwrap();
+        assert_eq!(
+            revoked_lines(&revoked),
+            vec!["# operator comment".to_owned(), fingerprint(0)]
+        );
+    }
+
+    #[test]
+    fn revoking_an_unknown_account_fails_without_touching_the_revocation_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config(directory.path());
+        let revoked = directory.path().join("revoked.txt");
+        config.revocation_file = Some(revoked.clone());
+        let signer = Signer::open_with_issuer(config, Arc::new(SequenceIssuer::new(0))).unwrap();
+        assert!(signer.revoke("nobody").is_err());
+        assert!(!revoked.exists());
+    }
+
+    #[test]
+    fn a_revoked_account_cannot_renew() {
+        let directory = tempfile::tempdir().unwrap();
+        let (signer, _key) = registered(
+            directory.path(),
+            config(directory.path()),
+            SequenceIssuer::new(1),
+        );
+        signer.revoke("alice").unwrap();
+        assert!(matches!(
+            signer.handle(SignerRequest::Challenge {
+                account: "alice".to_owned(),
+                purpose: Purpose::Renew,
+            }),
+            SignerResponse::Error {
+                code: ErrorCode::BadRequest,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn simultaneous_renewals_issue_exactly_one_certificate() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut issuer = SequenceIssuer::new(1);
+        issuer.delay = Duration::from_millis(40);
+        let (signer, key) = registered(directory.path(), config(directory.path()), issuer);
+        let requests: Vec<SignerRequest> = (0..4).map(|_| renew_request(&signer, &key)).collect();
+        let signer = Arc::new(signer);
+        let threads: Vec<_> = requests
+            .into_iter()
+            .map(|request| {
+                let signer = Arc::clone(&signer);
+                std::thread::spawn(move || signer.handle(request))
+            })
+            .collect();
+        let issued = threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .filter(|response| matches!(response, SignerResponse::Issued { .. }))
+            .count();
+        assert_eq!(issued, 1);
     }
 }

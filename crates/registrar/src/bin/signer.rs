@@ -78,11 +78,15 @@ async fn main() -> Result<()> {
         }
         Commands::Revoke { name } => {
             let signer = Signer::open(config)?;
-            let account = signer.revoke(&name)?;
+            let revocation = signer.revoke(&name)?;
             print(&format!(
-                "revoked account={} fingerprint={}",
-                account.name, account.cert_fingerprint
+                "revoked account={} certificates={}",
+                revocation.account.name,
+                revocation.fingerprints.len()
             ));
+            for fingerprint in &revocation.fingerprints {
+                print(&format!("revoked fingerprint={fingerprint}"));
+            }
             Ok(())
         }
         Commands::List => {
