@@ -130,15 +130,83 @@ fn hash_password() -> Result<()> {
         .context("cannot read the password")?;
     let confirmation = rpassword::prompt_password("Repeat operator password: ")
         .context("cannot read the password confirmation")?;
+    print_line(&hash_confirmed_password(&password, &confirmation)?);
+    Ok(())
+}
+
+fn hash_confirmed_password(password: &str, confirmation: &str) -> Result<String> {
     if password != confirmation {
         anyhow::bail!("passwords do not match");
     }
-    let hash = ircd_core::auth::hash_password(&password).context("cannot hash the password")?;
-    print_line(&hash);
-    Ok(())
+    ircd_core::auth::hash_password(password).context("cannot hash the password")
 }
 
 #[allow(clippy::print_stdout)]
 fn print_line(line: &str) {
     println!("{line}");
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use clap::error::ErrorKind;
+
+    use super::*;
+
+    #[test]
+    fn malformed_command_lines_are_refused() {
+        for (arguments, kind) in [
+            (&[][..], ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand),
+            (&["destroy-ca"], ErrorKind::InvalidSubcommand),
+            (
+                &["init-ca", "--dir", "d"],
+                ErrorKind::MissingRequiredArgument,
+            ),
+            (&["show"], ErrorKind::MissingRequiredArgument),
+            (
+                &["show", "--cert", "c", "--key", "k"],
+                ErrorKind::UnknownArgument,
+            ),
+            (
+                &["issue-client", "--dir", "d", "--name", "a", "--days=-1"],
+                ErrorKind::ValueValidation,
+            ),
+            (
+                &[
+                    "issue-client",
+                    "--dir",
+                    "d",
+                    "--name",
+                    "a",
+                    "--days=4294967296",
+                ],
+                ErrorKind::ValueValidation,
+            ),
+            (
+                &["issue-client", "--dir", "d", "--name", "a", "--days=1.5"],
+                ErrorKind::ValueValidation,
+            ),
+        ] {
+            let line = std::iter::once(&"ircd-cert").chain(arguments);
+            let error = Cli::try_parse_from(line).unwrap_err();
+            assert_eq!(error.kind(), kind, "{arguments:?}");
+        }
+        Cli::try_parse_from(["ircd-cert", "issue-client", "--dir", "d", "--name", "a"]).unwrap();
+    }
+
+    #[test]
+    fn a_mistyped_or_empty_operator_password_is_refused() {
+        for (password, confirmation, fragment) in [
+            ("secret", "Secret", "do not match"),
+            ("secret", "", "do not match"),
+            ("secret", "secret ", "do not match"),
+            ("", "", "cannot hash the password"),
+        ] {
+            let error = hash_confirmed_password(password, confirmation).unwrap_err();
+            assert!(error.to_string().contains(fragment), "{error:#}");
+        }
+        let hash = hash_confirmed_password("secret", "secret").unwrap();
+        assert!(hash.starts_with("$argon2id$"));
+    }
 }
