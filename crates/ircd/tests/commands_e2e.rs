@@ -84,7 +84,7 @@ async fn a_reconnect_with_the_same_client_certificate_replaces_the_old_session()
     let mut second = TestClient::connect(&server, certs, "alice").await;
     second.register("cassidy").await;
 
-    let lines = first.lines_until_eof().await;
+    let lines = first.lines_until_closed().await;
     assert_has_text(&lines, "Connection replaced by a new session");
 
     second.send("PING still-here").await;
@@ -101,8 +101,9 @@ async fn nickname_and_registration_errors_use_the_documented_numerics() {
     alice.send("JOIN #tooearly").await;
     assert!(alice.expect_numeric(451).await.contains(" 451"));
 
+    // The design document: a NICK with no parameter is 431, not 461.
     alice.send("NICK").await;
-    assert!(alice.expect_numeric(461).await.contains(" 461"));
+    assert!(alice.expect_numeric(431).await.contains(" 431"));
 
     alice.send("NICK :").await;
     assert!(alice.expect_numeric(432).await.contains(" 432"));
@@ -136,7 +137,9 @@ async fn ping_without_origin_gets_409_and_ping_round_trips() {
 
     alice.send("PING :token-123").await;
     let lines = alice.read_until("PONG").await;
-    assert_has_text(&lines, "PONG token-123 irc.test");
+    // The answering server first, the client's token last, where clients
+    // that measure lag look for it.
+    assert_has_text(&lines, "PONG irc.test token-123");
 }
 
 #[tokio::test]
@@ -160,7 +163,7 @@ async fn quit_broadcasts_to_channel_members_and_closes_the_connection() {
     assert_has_text(&lines, "QUIT");
     assert_has_text(&lines, "bye now");
 
-    let closed = alice.lines_until_eof().await;
+    let closed = alice.lines_until_closed().await;
     assert!(
         !closed.iter().any(|line| line.contains(" 001 ")),
         "the connection should close without a second welcome"
@@ -180,14 +183,22 @@ async fn server_password_forms_accept_and_refuse_registration() {
     no_pass.send("NICK alice").await;
     no_pass.send("USER alice 0 * :Alice").await;
     assert!(no_pass.expect_numeric(464).await.contains(" 464"));
-    let _ = no_pass.lines_until_eof().await;
+    let after = no_pass.lines_until_closed().await;
+    assert!(
+        !after.iter().any(|line| line.contains(" 001 ")),
+        "{after:?}"
+    );
 
     let mut wrong = TestClient::connect(&server, certs, "bob").await;
     wrong.send("PASS wrong-secret").await;
     wrong.send("NICK bob").await;
     wrong.send("USER bob 0 * :Bob").await;
     assert!(wrong.expect_numeric(464).await.contains(" 464"));
-    let _ = wrong.lines_until_eof().await;
+    let after = wrong.lines_until_closed().await;
+    assert!(
+        !after.iter().any(|line| line.contains(" 001 ")),
+        "{after:?}"
+    );
 
     let mut good = TestClient::connect(&server, certs, "carol").await;
     good.register_with_password("carol", "join-secret").await;
@@ -502,12 +513,9 @@ async fn channel_and_user_mode_forms() {
     assert_has_text(&bans, " 367 ");
     assert_has_text(&bans, "*!*@bad.example");
 
+    // The design document lists 472: an unknown mode is refused by name.
     alice.send("MODE #modes +z").await;
-    let ignored = alice.lines_for(Duration::from_millis(200)).await;
-    assert!(
-        !ignored.iter().any(|line| line.contains(" 472 ")),
-        "unknown channel modes are ignored, not rejected: {ignored:#?}"
-    );
+    assert!(alice.expect_numeric(472).await.contains(" 472 alice z "));
 
     alice.send("MODE #modes +p").await;
     let _ = alice.read_until("+p").await;
@@ -725,7 +733,7 @@ async fn kill_disconnects_the_target_and_reserves_the_nickname() {
     alice.send("KILL bob :policy violation").await;
     let killed = bob.read_until("KILL bob").await;
     assert_has_text(&killed, "policy violation");
-    let _ = bob.lines_until_eof().await;
+    let _ = bob.lines_until_closed().await;
 
     let quit = alice.lines_for(Duration::from_millis(500)).await;
     assert_has_text(&quit, "QUIT");
@@ -810,7 +818,7 @@ async fn enabled_die_stops_the_listener() {
     let _ = alice.read_until("MODE alice").await;
 
     alice.send("DIE").await;
-    let _ = alice.lines_until_eof().await;
+    let _ = alice.lines_until_closed().await;
     assert!(server.wait_for_exit().await, "the server did not stop");
 
     let mut refused = false;
@@ -1085,4 +1093,74 @@ async fn anonymous_local_and_secret_channels_protect_membership() {
             .any(|line| line.contains(" 319 ") && line.contains("#secret")),
         "a secret channel must not appear in WHOIS: {whois:#?}"
     );
+}
+
+async fn operator_on(server: &TestServer, certs: &support::TestCerts) -> TestClient {
+    let mut alice = TestClient::connect(server, certs, "alice").await;
+    alice.register("alice").await;
+    alice.send("OPER admin oper-secret").await;
+    assert!(alice.expect_numeric(381).await.contains(" 381"));
+    alice
+}
+
+#[tokio::test]
+async fn restart_ends_the_runtime_with_a_failure_so_a_supervisor_starts_it_again() {
+    let Some(certs) = certs() else { return };
+    let server = TestServer::start(certs, |config| {
+        config.server.allow_restart = true;
+        config.operators.push(support::operator());
+    })
+    .await;
+    let mut alice = operator_on(&server, certs).await;
+    alice.send("RESTART").await;
+    let _ = alice.lines_until_closed().await;
+    let result = server.exit_result().await.expect("the server did not stop");
+    let error = result.expect_err("RESTART must not look like a clean stop");
+    assert!(error.contains("restart"), "{error}");
+}
+
+#[tokio::test]
+async fn die_ends_the_runtime_cleanly_so_a_supervisor_leaves_it_stopped() {
+    let Some(certs) = certs() else { return };
+    let server = TestServer::start(certs, |config| {
+        config.server.allow_die = true;
+        config.operators.push(support::operator());
+    })
+    .await;
+    let mut alice = operator_on(&server, certs).await;
+    alice.send("DIE").await;
+    let _ = alice.lines_until_closed().await;
+    assert_eq!(server.exit_result().await, Some(Ok(())));
+}
+
+#[tokio::test]
+async fn a_shutdown_tells_every_client_and_closes_its_connection_before_the_runtime_ends() {
+    let Some(certs) = certs() else { return };
+    let mut server = TestServer::start(certs, |_| {}).await;
+    let mut alice = TestClient::connect(&server, certs, "alice").await;
+    alice.register("alice").await;
+    let mut bob = TestClient::connect(&server, certs, "bob").await;
+    bob.register("bob").await;
+
+    server.request_shutdown();
+    for client in [&mut alice, &mut bob] {
+        let lines = client.lines_until_closed().await;
+        assert_has_text(&lines, "ERROR :Server shutting down");
+    }
+    assert_eq!(server.exit_result().await, Some(Ok(())));
+}
+
+#[tokio::test]
+async fn a_client_that_never_reads_cannot_hold_up_a_shutdown() {
+    let Some(certs) = certs() else { return };
+    let mut server = TestServer::start(certs, |_| {}).await;
+    let mut alice = TestClient::connect(&server, certs, "alice").await;
+    alice.register("alice").await;
+    // An unfinished handshake is pending as well.
+    let _idle = tokio::net::TcpStream::connect(("127.0.0.1", server.port()))
+        .await
+        .unwrap();
+    server.request_shutdown();
+    // `exit_result` allows five seconds; nothing is read from `alice`.
+    assert_eq!(server.exit_result().await, Some(Ok(())));
 }

@@ -214,3 +214,131 @@ fn generated_server_certificate_uses_mldsa65() {
     assert!(text.contains("Signature Algorithm: ML-DSA-65"));
     assert!(text.contains("DNS:localhost"));
 }
+
+/// Run one handshake between `server` and a client built from the default
+/// (unrestricted-signature) provider that still offers only the hybrid group,
+/// presenting the named credential. Returns whether the server accepted.
+async fn server_accepts_client_credential(certs: &TestCerts, stem: &str) -> bool {
+    let server =
+        Arc::new(server_config(&certs.server_cert(), &certs.server_key(), &certs.ca()).unwrap());
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let acceptor = TlsAcceptor::from(server);
+    let server_task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        matches!(
+            tokio::time::timeout(Duration::from_secs(5), acceptor.accept(tcp)).await,
+            Ok(Ok(_))
+        )
+    });
+
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    let client = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(TLS13_ONLY)
+        .unwrap()
+        .with_root_certificates(load_root_store(&certs.ca()).unwrap())
+        .with_client_auth_cert(
+            load_certificates(&certs.client_cert_named(stem)).unwrap(),
+            load_private_key(&certs.client_key_named(stem)).unwrap(),
+        )
+        .unwrap();
+    let connector = TlsConnector::from(Arc::new(client));
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    if let Ok(Ok(mut tls)) = tokio::time::timeout(
+        Duration::from_secs(5),
+        connector.connect(ServerName::try_from("localhost".to_owned()).unwrap(), tcp),
+    )
+    .await
+    {
+        // TLS 1.3 clients finish before the server validates the certificate;
+        // push a byte so the alert surfaces.
+        let _ = tls.write_all(b"x").await;
+    }
+    server_task.await.unwrap()
+}
+
+#[test]
+fn the_provider_verifies_only_mldsa65_signatures() {
+    let provider = post_quantum_provider();
+    let algorithms = provider.signature_verification_algorithms;
+    assert_eq!(algorithms.all.len(), 1);
+    assert_eq!(algorithms.mapping.len(), 1);
+    assert_eq!(algorithms.mapping[0].0, rustls::SignatureScheme::ML_DSA_65);
+}
+
+#[tokio::test]
+async fn an_mldsa65_client_is_accepted_by_the_same_unrestricted_client_stack() {
+    if !support::require_mldsa() {
+        return;
+    }
+    // Control for the refusal tests below: the helper itself can succeed.
+    let certs = TestCerts::generate();
+    assert!(server_accepts_client_credential(&certs, "alice").await);
+}
+
+#[tokio::test]
+async fn a_classical_ecdsa_client_certificate_from_the_trusted_ca_is_refused() {
+    if !support::require_mldsa() {
+        return;
+    }
+    let certs = TestCerts::generate();
+    certs.issue_with_key(
+        "ecdsa",
+        false,
+        &["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"],
+    );
+    assert!(
+        !server_accepts_client_credential(&certs, "ecdsa").await,
+        "the server accepted an ECDSA client certificate"
+    );
+}
+
+#[tokio::test]
+async fn an_mldsa44_client_certificate_from_the_trusted_ca_is_refused() {
+    if !support::require_mldsa() {
+        return;
+    }
+    let certs = TestCerts::generate();
+    certs.issue_with_key("weak", false, &["-algorithm", "ML-DSA-44"]);
+    assert!(
+        !server_accepts_client_credential(&certs, "weak").await,
+        "the server accepted an ML-DSA-44 client certificate"
+    );
+}
+
+#[test]
+fn a_server_credential_that_is_not_mldsa65_is_refused_at_load_time() {
+    if !support::require_mldsa() {
+        return;
+    }
+    let certs = TestCerts::generate();
+    certs.issue_with_key(
+        "classical-server",
+        true,
+        &["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"],
+    );
+    let error = server_config(
+        &certs.client_cert_named("classical-server"),
+        &certs.client_key_named("classical-server"),
+        &certs.ca(),
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("ML-DSA-65"), "{error:#}");
+}
+
+#[test]
+fn a_client_credential_that_is_not_mldsa65_is_refused_at_load_time() {
+    if !support::require_mldsa() {
+        return;
+    }
+    let certs = TestCerts::generate();
+    certs.issue_with_key("weak", false, &["-algorithm", "ML-DSA-44"]);
+    let error = client_config(
+        &certs.client_cert_named("weak"),
+        &certs.client_key_named("weak"),
+        &certs.ca(),
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("ML-DSA-65"), "{error:#}");
+}
