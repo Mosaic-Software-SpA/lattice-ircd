@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ircd::tls::{certificate_fingerprint_hex, client_config, load_certificates};
-use rustls_pki_types::ServerName;
+use rustls::pki_types::ServerName;
 use support::{TestCerts, TestClient, TestServer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
