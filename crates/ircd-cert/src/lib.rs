@@ -86,28 +86,31 @@ pub fn issue_server(dir: &Path, name: &str, sans: &[String], days: u32) -> Resul
     }
     let san_value = entries.join(",");
 
-    generate_key(&key)?;
-    let subject = format!("/CN={name}");
-    run(Command::new("openssl")
-        .args(["req", "-new", "-key"])
-        .arg(&key)
-        .args(["-subj", &subject, "-out"])
-        .arg(&csr))?;
+    let key_created = std::cell::Cell::new(false);
+    let issued = (|| {
+        generate_key(&key)?;
+        key_created.set(true);
+        let subject = format!("/CN={name}");
+        run(Command::new("openssl")
+            .args(["req", "-new", "-key"])
+            .arg(&key)
+            .args(["-subj", &subject, "-out"])
+            .arg(&csr))?;
 
-    fs::write(
-        &ext,
-        format!(
-            "basicConstraints=critical,CA:FALSE\n\
-             keyUsage=critical,digitalSignature\n\
-             extendedKeyUsage=serverAuth\n\
-             subjectAltName={san_value}\n"
-        ),
-    )
-    .with_context(|| format!("cannot write {}", ext.display()))?;
+        fs::write(
+            &ext,
+            format!(
+                "basicConstraints=critical,CA:FALSE\n\
+                 keyUsage=critical,digitalSignature\n\
+                 extendedKeyUsage=serverAuth\n\
+                 subjectAltName={san_value}\n"
+            ),
+        )
+        .with_context(|| format!("cannot write {}", ext.display()))?;
 
-    sign_csr(dir, &csr, &ext, &cert, days)?;
-    cleanup(&[&csr, &ext]);
-    Ok(())
+        sign_csr(dir, &csr, &ext, &cert, days)
+    })();
+    finish_issuance(issued, key_created.get(), &key, &cert, &csr, &ext)
 }
 
 /// Issue an ML-DSA client certificate with a locally generated key.
@@ -128,25 +131,28 @@ pub fn issue_client(dir: &Path, name: &str, days: u32) -> Result<()> {
         bail!("refusing to overwrite the existing client certificate for {name}");
     }
 
-    generate_key(&key)?;
-    let subject = format!("/CN={name}");
-    run(Command::new("openssl")
-        .args(["req", "-new", "-key"])
-        .arg(&key)
-        .args(["-subj", &subject, "-out"])
-        .arg(&csr))?;
+    let key_created = std::cell::Cell::new(false);
+    let issued = (|| {
+        generate_key(&key)?;
+        key_created.set(true);
+        let subject = format!("/CN={name}");
+        run(Command::new("openssl")
+            .args(["req", "-new", "-key"])
+            .arg(&key)
+            .args(["-subj", &subject, "-out"])
+            .arg(&csr))?;
 
-    fs::write(
-        &ext,
-        "basicConstraints=critical,CA:FALSE\n\
-         keyUsage=critical,digitalSignature\n\
-         extendedKeyUsage=clientAuth\n",
-    )
-    .with_context(|| format!("cannot write {}", ext.display()))?;
+        fs::write(
+            &ext,
+            "basicConstraints=critical,CA:FALSE\n\
+             keyUsage=critical,digitalSignature\n\
+             extendedKeyUsage=clientAuth\n",
+        )
+        .with_context(|| format!("cannot write {}", ext.display()))?;
 
-    sign_csr(dir, &csr, &ext, &cert, days)?;
-    cleanup(&[&csr, &ext]);
-    Ok(())
+        sign_csr(dir, &csr, &ext, &cert, days)
+    })();
+    finish_issuance(issued, key_created.get(), &key, &cert, &csr, &ext)
 }
 
 /// Issue a client certificate for a caller-supplied ML-DSA-65 public key.
@@ -215,6 +221,13 @@ pub fn sign_public_key_with_openssl(
                      extendedKeyUsage=clientAuth\n";
     write_new_file(&ext, extension)?;
 
+    let serial = match random_serial(openssl) {
+        Ok(serial) => serial,
+        Err(error) => {
+            cleanup(&[&ext]);
+            return Err(error);
+        }
+    };
     let result = run(Command::new(openssl)
         .args(["x509", "-new", "-force_pubkey"])
         .arg(pubkey)
@@ -222,8 +235,7 @@ pub fn sign_public_key_with_openssl(
         .arg(dir.join("ca.pem"))
         .args(["-CAkey"])
         .arg(dir.join("ca-key.pem"))
-        .args(["-CAcreateserial", "-CAserial"])
-        .arg(dir.join("ca.srl"))
+        .args(["-set_serial", &serial])
         .args(["-extfile"])
         .arg(&ext)
         .arg("-out")
@@ -415,7 +427,21 @@ fn write_new_file(path: &Path, contents: &str) -> Result<()> {
         .with_context(|| format!("cannot write {}", path.display()))
 }
 
+/// A random 128-bit certificate serial number.
+///
+/// A serial file shared by parallel issuances can be read half-written or
+/// hand out one number twice.
+fn random_serial(openssl: &Path) -> Result<String> {
+    let digits = run(Command::new(openssl).args(["rand", "-hex", "16"]))?;
+    let digits = digits.trim();
+    if digits.len() != 32 || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("OpenSSL returned an unusable random serial number");
+    }
+    Ok(format!("0x{digits}"))
+}
+
 fn sign_csr(dir: &Path, csr: &Path, ext: &Path, cert: &Path, days: u32) -> Result<()> {
+    let serial = random_serial(Path::new("openssl"))?;
     run(Command::new("openssl")
         .args(["x509", "-req", "-in"])
         .arg(csr)
@@ -423,8 +449,7 @@ fn sign_csr(dir: &Path, csr: &Path, ext: &Path, cert: &Path, days: u32) -> Resul
         .arg(dir.join("ca.pem"))
         .args(["-CAkey"])
         .arg(dir.join("ca-key.pem"))
-        .args(["-CAcreateserial", "-CAserial"])
-        .arg(dir.join("ca.srl"))
+        .args(["-set_serial", &serial])
         .args(["-days", &days.to_string(), "-extfile"])
         .arg(ext)
         .arg("-out")
@@ -466,6 +491,29 @@ fn restrict_key_permissions(path: &Path) -> Result<()> {
 #[cfg(not(unix))]
 fn restrict_key_permissions(_path: &Path) -> Result<()> {
     Ok(())
+}
+
+/// Remove the request files, and on failure the key and certificate too.
+///
+/// A key without a certificate is useless and would make the next attempt
+/// refuse to run. The key and certificate are removed only when this attempt
+/// created the key: if key generation itself was refused, the files belong
+/// to someone else (a concurrent run) and are left alone.
+fn finish_issuance(
+    issued: Result<()>,
+    key_created: bool,
+    key: &Path,
+    cert: &Path,
+    csr: &Path,
+    ext: &Path,
+) -> Result<()> {
+    if key_created {
+        cleanup(&[csr, ext]);
+        if issued.is_err() {
+            cleanup(&[key, cert]);
+        }
+    }
+    issued
 }
 
 fn cleanup(files: &[&Path]) {
