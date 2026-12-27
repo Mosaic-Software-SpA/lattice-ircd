@@ -1160,3 +1160,171 @@ impl ServerState {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_fixtures::{NOW, config, run, server};
+
+    #[test]
+    fn an_invalid_configuration_never_becomes_a_server() {
+        let mut bad = config();
+        bad.tls.require_client_cert = false;
+        assert_eq!(
+            ServerState::new(bad, NOW, Vec::new()).err(),
+            Some(ConfigError::ClientCertificatesRequired)
+        );
+    }
+
+    #[test]
+    fn a_connection_is_refused_when_duplicated_denied_or_over_the_cap() {
+        let mut config = config();
+        config.access.max_connections_per_ip = 1;
+        config.access.deny = vec!["198.51.100.*".to_owned()];
+        let mut state = ServerState::new(config, NOW, Vec::new()).unwrap();
+        assert_eq!(state.connect(1, "192.0.2.1", true, None, NOW), Ok(()));
+        for (conn, host, refusal) in [
+            (1, "192.0.2.2", AdmissionRefusal::DuplicateConnection),
+            (2, "198.51.100.1", AdmissionRefusal::AccessDenied),
+            (2, "192.0.2.1", AdmissionRefusal::TooManyConnections),
+        ] {
+            assert_eq!(state.connect(conn, host, true, None, NOW), Err(refusal));
+            assert!(!refusal.as_str().is_empty());
+        }
+        assert_eq!(state.connection_count(), 1);
+        // The refused connection was told why and must be closed.
+        assert_eq!(state.take_outbox().len(), 2);
+        assert!(state.should_close(2));
+    }
+
+    #[test]
+    fn lookups_of_unknown_or_malformed_names_find_nothing() {
+        let state = server();
+        for name in ["", " ", "nobody", "alice ", "\u{fffd}", "#room"] {
+            assert!(state.find_user(name).is_none(), "{name:?}");
+        }
+        for name in ["", "#", "room", "#room ", "alice"] {
+            assert!(state.find_channel(name).is_none(), "{name:?}");
+        }
+        assert!(state.user(0).is_none() && state.user(u64::MAX).is_none());
+        assert!(state.user_for_conn(99).is_none() && state.connection(99).is_none());
+        assert!(!state.is_oper(99));
+        assert!(!state.shares_credential(1, 99) && !state.shares_credential(99, 1));
+        assert!(state.credential_siblings(99).is_empty());
+    }
+
+    #[test]
+    fn acting_on_a_connection_or_channel_that_is_gone_changes_nothing() {
+        let mut state = server();
+        let message = Message::new(Command::Named("PING".to_owned()), Vec::new());
+        state.send_to_user(99, &message);
+        state.send_to_channel("#none", &message, None);
+        state.send_to_common_channels(99, &message, true);
+        state.request_close(99, CloseReason::Killed);
+        state.note_close_reason(99, CloseReason::Killed);
+        state.disconnect(99, NOW, "gone");
+        assert!(state.take_outbox().is_empty() && state.take_closed().is_empty());
+        assert_eq!((state.user_count(), state.channel_count()), (3, 1));
+    }
+
+    #[test]
+    fn the_first_reason_for_closing_is_the_one_reported() {
+        let mut state = server();
+        state.request_close(1, CloseReason::PingTimeout);
+        state.request_close(1, CloseReason::Killed);
+        state.note_close_reason(1, CloseReason::TransportClosed);
+        assert!(
+            run(&mut state, 1, "JOIN #late").is_empty(),
+            "closing clients are ignored"
+        );
+        state.disconnect(1, NOW, "bye");
+        state.disconnect(1, NOW, "bye");
+        let closed = state.take_closed();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].reason, CloseReason::PingTimeout);
+    }
+
+    #[test]
+    fn a_reservation_ends_on_time_and_covers_only_its_own_kind() {
+        let mut state = server();
+        state.reserve_unavailable("Ghost", UnavailableKind::Nick, NOW + 10);
+        assert!(state.is_unavailable("GHOST", UnavailableKind::Nick, NOW + 9));
+        assert!(!state.is_unavailable("ghost", UnavailableKind::Nick, NOW + 10));
+        assert!(!state.is_unavailable("ghost", UnavailableKind::Channel, NOW));
+        assert!(!state.is_unavailable("", UnavailableKind::Nick, NOW));
+        state.sweep_connections(NOW + 10);
+        assert_eq!(state.unavailable_count(), 0);
+    }
+
+    #[test]
+    fn revoking_an_unknown_or_no_certificate_disconnects_nobody() {
+        let mut state = server();
+        state.connect(9, "192.0.2.9", false, None, NOW).unwrap();
+        assert_eq!(state.disconnect_revoked(&[], NOW), 0);
+        assert_eq!(state.disconnect_revoked(&[[0; 32], [0xff; 32]], NOW), 0);
+        assert_eq!(state.disconnect_revoked(&[[2; 32], [2; 32]], NOW), 1);
+        assert!(state.find_user("bob").is_none() && state.connection(9).is_some());
+    }
+
+    #[test]
+    fn an_unknown_channel_flag_is_rejected_by_set() {
+        let mut modes = ChannelModes::default();
+        for flag in (0..=u8::MAX).map(char::from) {
+            assert_eq!(
+                modes.set(flag, true),
+                "aimnqpsrt".contains(flag),
+                "{flag:?}"
+            );
+        }
+        assert_eq!(modes.as_str(), "+aimnpqrst");
+        assert_eq!(ChannelModes::default().as_str(), "+");
+    }
+
+    #[test]
+    fn a_user_without_modes_is_reported_as_a_single_plus_sign() {
+        let mut someone = crate::test_fixtures::user(1, "alice");
+        assert_eq!(someone.mode_string(), "+");
+        someone.away = Some("out".to_owned());
+        assert_eq!(someone.mode_string(), "+a");
+    }
+
+    #[test]
+    fn debug_output_never_contains_the_password() {
+        let mut state = ServerState::new(config(), NOW, Vec::new()).unwrap();
+        state.connect(1, "192.0.2.1", true, None, NOW).unwrap();
+        run(&mut state, 1, "PASS hunter2");
+        let text = format!("{:?} {state:?}", state.connection(1));
+        assert!(
+            text.contains("redacted") && !text.contains("hunter2"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn nickname_history_is_bounded_per_name_and_overall() {
+        let mut state = server();
+        let someone = crate::test_fixtures::user(7, "ghost");
+        for second in 0..50 {
+            state.push_history(&someone, NOW + second);
+        }
+        assert_eq!(
+            state.nick_history["ghost"].len(),
+            limit::MAX_HISTORY_PER_NICK
+        );
+        for index in 0..limit::MAX_HISTORY_NICKS as u64 {
+            let entry = NickHistoryEntry {
+                nick: String::new(),
+                username: String::new(),
+                hostname: String::new(),
+                realname: String::new(),
+                left_at: NOW + 100 + index,
+            };
+            state.record_history(format!("n{index}"), entry);
+        }
+        assert_eq!(state.history_nick_count(), limit::MAX_HISTORY_NICKS);
+        assert!(
+            !state.nick_history.contains_key("ghost"),
+            "the oldest goes first"
+        );
+    }
+}

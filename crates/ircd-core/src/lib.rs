@@ -26,3 +26,5 @@ pub mod proto;
 mod rules;
 pub mod server;
 pub mod state;
+#[cfg(test)]
+mod test_fixtures;

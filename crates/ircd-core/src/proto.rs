@@ -179,3 +179,106 @@ const fn is_special(byte: u8) -> bool {
         b'[' | b']' | b'\\' | b'`' | b'_' | b'^' | b'{' | b'|' | b'}'
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ProtoError::{Empty, InvalidCharacter, InvalidSafeChannel, ReservedName, TooLong};
+
+    #[test]
+    fn every_byte_is_judged_in_the_first_and_in_later_nickname_positions() {
+        for byte in 0..=u8::MAX {
+            let starts = byte.is_ascii_alphabetic() || b"[]\\`_^{|}".contains(&byte);
+            let continues = starts || byte.is_ascii_digit() || byte == b'-';
+            assert_eq!(
+                validate_nick(&[byte], 9).is_ok(),
+                starts,
+                "first {byte:#04x}"
+            );
+            assert_eq!(
+                validate_nick(&[b'a', byte], 9).is_ok(),
+                continues,
+                "later {byte:#04x}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_nickname_must_not_be_empty_too_long_or_reserved() {
+        assert_eq!(validate_nick(b"", 9), Err(Empty));
+        assert_eq!(validate_nick(b"ninechars", 9), Ok(()));
+        assert_eq!(validate_nick(b"tenletters", 9), Err(TooLong));
+        assert_eq!(validate_nick(b"a", 0), Err(TooLong));
+        assert_eq!(validate_nick(b"anonymous", 9), Err(ReservedName));
+        assert_eq!(validate_nick(b"ANONymous", 9), Err(ReservedName));
+        assert_eq!(
+            validate_nick("\u{e9}ve".as_bytes(), 9),
+            Err(InvalidCharacter)
+        );
+    }
+
+    #[test]
+    fn a_channel_name_needs_a_known_prefix_a_name_and_legal_characters() {
+        assert_eq!(validate_channel(b"", 50), Err(Empty));
+        assert_eq!(validate_channel(b"#a", 1), Err(TooLong));
+        for prefix_only in [&b"#"[..], b"&", b"+", b"!"] {
+            assert!(validate_channel(prefix_only, 50).is_err());
+        }
+        for byte in 0..=u8::MAX {
+            assert_eq!(
+                validate_channel(&[byte, b'a'], 50).is_ok(),
+                b"#&+".contains(&byte),
+                "prefix {byte:#04x}"
+            );
+            assert_eq!(
+                validate_channel(&[b'#', byte], 50).is_ok(),
+                !b"\0\x07\n\r ,:".contains(&byte),
+                "name {byte:#04x}"
+            );
+        }
+        assert!(validate_channel(&[b"#".to_vec(), vec![b'x'; 49]].concat(), 50).is_ok());
+        assert_eq!(
+            validate_channel(&[b"#".to_vec(), vec![b'x'; 50]].concat(), 50),
+            Err(TooLong)
+        );
+    }
+
+    #[test]
+    fn a_safe_channel_needs_a_complete_upper_case_identifier_and_a_name() {
+        assert_eq!(validate_channel(b"!ABC12x", 50), Ok(ChannelKind::Safe));
+        for bad in [&b"!a"[..], b"!ABC12", b"!abc12x", b"!ABC1-x", b"!ABC1\xffx"] {
+            assert_eq!(
+                validate_channel(bad, 50),
+                Err(InvalidSafeChannel),
+                "{bad:?}"
+            );
+        }
+        // Called on its own it must not trust its caller about the length.
+        assert_eq!(validate_safe_channel(b""), Err(InvalidSafeChannel));
+    }
+
+    #[test]
+    fn a_username_must_not_be_empty_too_long_or_break_the_user_at_host_form() {
+        assert_eq!(validate_username(b""), Err(Empty));
+        assert_eq!(validate_username(&[b'u'; 64]), Ok(()));
+        assert_eq!(validate_username(&[b'u'; 65]), Err(TooLong));
+        for byte in 0..=u8::MAX {
+            assert_eq!(
+                validate_username(&[b'u', byte]).is_ok(),
+                !b"\0\n\r @".contains(&byte),
+                "{byte:#04x}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_channel_key_must_be_short_seven_bit_text_without_spaces() {
+        assert_eq!(validate_key(b""), Err(Empty));
+        assert_eq!(validate_key(&[b'k'; 23]), Ok(()));
+        assert_eq!(validate_key(&[b'k'; 24]), Err(TooLong));
+        for byte in 0..=u8::MAX {
+            let allowed = matches!(byte, 1..=5 | 7 | 8 | 12 | 14..=31 | 33..=127);
+            assert_eq!(validate_key(&[byte]).is_ok(), allowed, "{byte:#04x}");
+        }
+    }
+}

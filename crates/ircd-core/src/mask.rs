@@ -97,7 +97,7 @@ pub fn canonical_user_mask(mask: &str) -> String {
 
 #[cfg(test)]
 mod canonical_tests {
-    use super::{canonical_user_mask, matches_folded};
+    use super::{canonical_user_mask, matches, matches_folded};
 
     #[test]
     fn short_masks_are_expanded_and_full_masks_are_left_alone() {
@@ -113,5 +113,57 @@ mod canonical_tests {
         assert!(matches_folded(b"ALICE!*@*", b"alice!~a@host"));
         assert!(matches_folded(b"nick[a]!*@*", b"NICK{A}!u@h"));
         assert!(!matches_folded(b"alice!*@*", b"alicia!~a@host"));
+    }
+
+    #[test]
+    fn a_pattern_that_does_not_cover_the_whole_text_does_not_match() {
+        assert!(matches(b"", b"") && matches(b"*", b"") && matches(b"***", b"abc"));
+        for (pattern, text) in [
+            (&b""[..], &b"a"[..]),
+            (b"a", b""),
+            (b"?", b""),
+            (b"?", b"ab"),
+            (b"a", b"ab"),
+            (b"ab", b"a"),
+            (b"*a", b"ab"),
+            (b"a*b", b"a"),
+            (b"*??", b"a"),
+            (b"A", b"a"),
+        ] {
+            assert!(!matches(pattern, text), "{pattern:?} {text:?}");
+        }
+    }
+
+    #[test]
+    fn broken_escapes_are_literal_and_invalid_bytes_are_ordinary_octets() {
+        assert!(matches(b"\\", b"\\"));
+        assert!(matches(b"\\a", b"\\a"));
+        assert!(matches(b"a\\*", b"a*") && !matches(b"a\\*", b"ab"));
+        assert!(!matches(b"a\\*", b"a") && !matches(b"a\\?", b"a"));
+        assert!(matches(b"*\\?", b"what?") && !matches(b"*\\?", b"whatx"));
+        assert!(matches(b"?\xff\0", b"a\xff\0") && !matches(b"\xff", b"\xfe"));
+    }
+
+    #[test]
+    fn a_pattern_made_to_backtrack_finishes_quickly() {
+        let pattern = b"*a".repeat(250);
+        let mut text = vec![b'a'; 510];
+        assert!(matches(&pattern, &text));
+        text.push(b'b');
+        assert!(!matches(&pattern, &text));
+    }
+
+    #[test]
+    fn malformed_user_masks_stay_malformed_instead_of_covering_everyone() {
+        for (mask, expected) in [
+            ("@", "*!@"),
+            ("!", "!@*"),
+            ("!@", "!@"),
+            ("a@b!c", "a@b!c"),
+            (" ", " !*@*"),
+        ] {
+            assert_eq!(canonical_user_mask(mask), expected);
+            assert!(!matches_folded(expected.as_bytes(), b"alice!~a@host"));
+        }
     }
 }

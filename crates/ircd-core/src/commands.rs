@@ -1532,13 +1532,7 @@ fn apply_mode_change(
             }
             ModeOutcome::from_change(channel.modes.as_str() != before)
         }
-        flag => ModeOutcome::Refused(
-            ERR_UNKNOWNMODE,
-            vec![
-                flag.to_string().into_bytes(),
-                b"is unknown mode char to me".to_vec(),
-            ],
-        ),
+        flag => ModeOutcome::Refused(ERR_UNKNOWNMODE, vec![flag.to_string().into_bytes()]),
     }
 }
 
@@ -1632,4 +1626,321 @@ fn hex_fingerprint(fingerprint: &[u8; 32]) -> String {
         let _ = write!(output, "{byte:02x}");
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_fixtures::{NOW, channel, mask_entry, run, server, user};
+
+    fn parsed(mode: &[u8], arguments: &[&[u8]]) -> Vec<(bool, char, Option<String>)> {
+        parse_mode_changes(mode, arguments)
+            .into_iter()
+            .map(|change| (change.adding, change.flag, change.argument))
+            .collect()
+    }
+
+    #[test]
+    fn mode_strings_without_flags_or_arguments_parse_to_what_is_there() {
+        for empty in [&b""[..], b"+", b"-", b"+-+-"] {
+            assert!(parsed(empty, &[b"unused"]).is_empty(), "{empty:?}");
+        }
+        assert_eq!(parsed(b"o", &[]), [(true, 'o', None)]);
+        assert_eq!(parsed(b"-l", &[b"5"]), [(false, 'l', None)]);
+        assert_eq!(parsed(b"+\xff", &[]), [(true, '\u{ff}', None)]);
+        assert_eq!(
+            parsed(b"+k", &[b"\xff"]),
+            [(true, 'k', Some("\u{fffd}".to_owned()))]
+        );
+    }
+
+    #[test]
+    fn one_mode_line_carries_at_most_three_arguments_and_twelve_changes() {
+        let arguments: Vec<&[u8]> = vec![b"a"; 10];
+        let with_arguments = parsed(b"+vvvvv", &arguments)
+            .iter()
+            .filter(|(_, _, argument)| argument.is_some())
+            .count();
+        assert_eq!(with_arguments, 3);
+        assert_eq!(parsed(&[b'm'; 510], &[]).len(), limit::MAX_MODE_CHANGES);
+    }
+
+    fn apply(
+        room: &mut Channel,
+        adding: bool,
+        flag: char,
+        argument: Option<&str>,
+        target: Option<&User>,
+    ) -> ModeOutcome {
+        let change = ModeChange {
+            adding,
+            flag,
+            argument: argument.map(str::to_owned),
+        };
+        apply_mode_change(room, &change, target, "alice!~alice@h", 2, NOW)
+    }
+
+    fn refusal(outcome: &ModeOutcome) -> Option<u16> {
+        match outcome {
+            ModeOutcome::Refused(code, _) => Some(*code),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn an_unknown_mode_flag_is_refused_and_changes_nothing() {
+        let known = "beIovklapsimnt";
+        for flag in (0..=u8::MAX)
+            .map(char::from)
+            .filter(|flag| !known.contains(*flag))
+        {
+            for adding in [true, false] {
+                let mut room = channel("#room");
+                let outcome = apply(&mut room, adding, flag, Some("x"), None);
+                assert_eq!(refusal(&outcome), Some(ERR_UNKNOWNMODE), "{flag:?}");
+                assert_eq!(room.modes, ChannelModes::default());
+            }
+        }
+    }
+
+    #[test]
+    fn a_mode_missing_its_argument_is_refused_or_ignored() {
+        let mut room = channel("#room");
+        for flag in ['k', 'l', 'o', 'v'] {
+            let outcome = apply(&mut room, true, flag, None, None);
+            assert_eq!(refusal(&outcome), Some(ERR_NEEDMOREPARAMS), "{flag}");
+        }
+        for flag in ['b', 'e', 'I'] {
+            let outcome = apply(&mut room, true, flag, None, None);
+            assert!(matches!(outcome, ModeOutcome::Unchanged), "{flag}");
+        }
+        assert!(room.bans.is_empty() && room.excepts.is_empty() && room.invite_masks.is_empty());
+    }
+
+    #[test]
+    fn unusable_keys_and_limits_leave_the_channel_as_it_was() {
+        let mut room = channel("#room");
+        let long = "k".repeat(24);
+        for key in ["", "two words", "caf\u{e9}", "a\tb", &long] {
+            let outcome = apply(&mut room, true, 'k', Some(key), None);
+            assert!(matches!(outcome, ModeOutcome::Unchanged), "{key:?}");
+            assert_eq!(room.key, None);
+        }
+        for limit in [
+            "",
+            "0",
+            "-1",
+            "1.5",
+            "ten",
+            " 5",
+            "5 ",
+            "4294967296",
+            "\u{fffd}",
+        ] {
+            let outcome = apply(&mut room, true, 'l', Some(limit), None);
+            assert!(matches!(outcome, ModeOutcome::Unchanged), "{limit:?}");
+            assert_eq!(room.limit, None);
+        }
+        assert!(matches!(
+            apply(&mut room, true, 'l', Some("4294967295"), None),
+            ModeOutcome::Applied
+        ));
+        assert!(matches!(
+            apply(&mut room, true, 'k', Some("one"), None),
+            ModeOutcome::Applied
+        ));
+        assert_eq!(
+            refusal(&apply(&mut room, true, 'k', Some("two"), None)),
+            Some(ERR_KEYSET)
+        );
+        assert_eq!(room.key.as_deref(), Some("one"));
+    }
+
+    #[test]
+    fn status_can_be_given_only_to_an_existing_member() {
+        let mut room = channel("#room");
+        let bob = user(2, "bob");
+        assert_eq!(
+            refusal(&apply(&mut room, true, 'o', Some("nobody"), None)),
+            Some(ERR_NOSUCHNICK)
+        );
+        assert_eq!(
+            refusal(&apply(&mut room, true, 'o', Some(""), None)),
+            Some(ERR_NOSUCHNICK)
+        );
+        assert_eq!(
+            refusal(&apply(&mut room, true, 'v', Some("bob"), Some(&bob))),
+            Some(ERR_USERNOTINCHANNEL)
+        );
+        room.members.insert(2, Membership::default());
+        assert!(matches!(
+            apply(&mut room, false, 'o', Some("bob"), Some(&bob)),
+            ModeOutcome::Unchanged
+        ));
+        assert!(matches!(
+            apply(&mut room, true, 'o', Some("bob"), Some(&bob)),
+            ModeOutcome::Applied
+        ));
+        assert!(room.members[&2].is_op);
+    }
+
+    #[test]
+    fn a_mask_list_refuses_duplicates_unknown_removals_and_overflow() {
+        let mut room = channel("#room");
+        assert!(matches!(
+            apply(&mut room, false, 'b', Some("x"), None),
+            ModeOutcome::Unchanged
+        ));
+        assert!(matches!(
+            apply(&mut room, true, 'b', Some("x"), None),
+            ModeOutcome::Applied
+        ));
+        assert!(matches!(
+            apply(&mut room, true, 'b', Some("X!*@*"), None),
+            ModeOutcome::Unchanged
+        ));
+        room.bans.push(mask_entry("y!*@*"));
+        assert_eq!(
+            refusal(&apply(&mut room, true, 'b', Some("z"), None)),
+            Some(ERR_BANLISTFULL)
+        );
+        assert_eq!(room.bans.len(), 2);
+    }
+
+    #[test]
+    fn a_secret_channel_cannot_also_be_private_and_only_local_ones_are_anonymous() {
+        let mut room = channel("#room");
+        assert!(matches!(
+            apply(&mut room, true, 'a', None, None),
+            ModeOutcome::Unchanged
+        ));
+        assert!(matches!(
+            apply(&mut room, true, 's', None, None),
+            ModeOutcome::Applied
+        ));
+        assert!(matches!(
+            apply(&mut room, true, 'p', None, None),
+            ModeOutcome::Unchanged
+        ));
+        assert!(room.modes.secret && !room.modes.private && !room.modes.anonymous);
+        room.kind = proto::ChannelKind::Local;
+        assert!(matches!(
+            apply(&mut room, true, 'a', None, None),
+            ModeOutcome::Applied
+        ));
+    }
+
+    #[test]
+    fn each_command_answers_wrong_input_with_its_own_numeric() {
+        for (line, expected) in [
+            ("JOIN", "461 alice JOIN :"),
+            ("JOIN :", "403 alice * :"),
+            ("JOIN :bad name", "403 alice bad :"),
+            ("JOIN !ABC12x", "476 alice !ABC12x :"),
+            ("JOIN #a,,#b", "403 alice * :"),
+            ("PART", "461 alice PART :"),
+            ("PART :", "403 alice * :"),
+            ("TOPIC", "461 alice TOPIC :"),
+            ("TOPIC #none :x", "403 alice #none :"),
+            ("NAMES #none", "366 alice #none :"),
+            ("LIST #none", "323 alice :"),
+            ("INVITE bob", "461 alice INVITE :"),
+            ("INVITE nobody #room", "401 alice nobody :"),
+            ("INVITE carol :not a channel", "403 alice not :"),
+            ("INVITE carol room", "403 alice room :"),
+            ("INVITE carol :", "403 alice * :"),
+            ("KICK #room", "461 alice KICK :"),
+            ("KICK #none bob", "403 alice #none :"),
+            ("KICK #room nobody", "401 alice nobody :"),
+            ("KICK #room carol", "441 alice carol #room :"),
+            ("MODE", "461 alice MODE :"),
+            ("MODE #none +t", "403 alice #none :"),
+            ("MODE bob +i", "502 alice :"),
+            ("MODE alice +Q", "501 alice :"),
+            ("STATS :", "219 alice u :"),
+            ("STATS :?", "219 alice ? :"),
+            ("WHO :", "315 alice * :"),
+            ("WHOIS", "431 alice :"),
+            ("WHOIS :", "401 alice * :"),
+            ("WHOIS other.server alice", "402 alice other.server :"),
+            ("WHOWAS", "431 alice :"),
+            ("WHOWAS :", "406 alice * :"),
+            ("ISON", "303 alice :"),
+            ("USERHOST nobody", "302 alice :"),
+            ("OPER root", "461 alice OPER :"),
+            ("OPER root wrong", "464 alice :"),
+            ("KILL bob :x", "481 alice :"),
+            ("WALLOPS :x", "481 alice :"),
+            ("REHASH", "481 alice :"),
+            ("DIE", "481 alice :"),
+            ("RESTART", "481 alice :"),
+        ] {
+            let mut state = server();
+            let lines = run(&mut state, 1, line);
+            let expected = format!(":irc.test {expected}");
+            assert!(
+                lines.iter().any(|sent| sent.starts_with(&expected)),
+                "{line}: {lines:?}"
+            );
+            assert!(state.take_actions().is_empty(), "{line}");
+            assert_eq!(state.user_count(), 3, "{line}");
+        }
+    }
+
+    #[test]
+    fn an_operator_gets_errors_too_and_die_and_restart_stay_off_by_default() {
+        for (line, expected) in [
+            ("KILL", "461 alice KILL :"),
+            ("KILL nobody :x", "401 alice nobody :"),
+            ("WALLOPS", "461 alice WALLOPS :"),
+            ("CONNECT", "461 alice CONNECT :"),
+            ("SQUIT nowhere", "402 alice nowhere :"),
+            ("DIE", "481 alice :"),
+            ("RESTART", "481 alice :"),
+        ] {
+            let mut state = server();
+            state
+                .users
+                .values_mut()
+                .for_each(|user| user.modes.oper = true);
+            let lines = run(&mut state, 1, line);
+            let expected = format!(":irc.test {expected}");
+            assert!(
+                lines.iter().any(|sent| sent.starts_with(&expected)),
+                "{line}: {lines:?}"
+            );
+            assert!(state.take_actions().is_empty(), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_member_without_operator_status_cannot_change_the_channel() {
+        let mut state = server();
+        run(&mut state, 1, "MODE #room +t");
+        for line in [
+            "MODE #room +m",
+            "MODE #room +b x",
+            "KICK #room alice",
+            "TOPIC #room :x",
+        ] {
+            let lines = run(&mut state, 2, line);
+            assert!(
+                lines[0].starts_with(":irc.test 482 bob #room :"),
+                "{line}: {lines:?}"
+            );
+        }
+        assert_eq!(state.find_channel("#room").unwrap().members.len(), 2);
+    }
+
+    #[test]
+    fn the_lockout_key_follows_the_certificate_or_else_the_address() {
+        let mut someone = user(1, "alice");
+        assert_eq!(oper_attempt_key(&someone), "host:203.0.113.7");
+        someone.fingerprint = Some([0x0a; 32]);
+        assert_eq!(
+            oper_attempt_key(&someone),
+            format!("fp:{}", "0a".repeat(32))
+        );
+        assert_eq!(hex_fingerprint(&[0xff; 32]), "ff".repeat(32));
+    }
 }

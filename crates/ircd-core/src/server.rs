@@ -780,3 +780,248 @@ impl ServerState {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_fixtures::{NOW, config, hostile_values, run, server};
+
+    const COMMANDS: [&str; 43] = [
+        "PASS", "NICK", "USER", "PING", "PONG", "ERROR", "OPER", "MODE", "JOIN", "PART", "TOPIC",
+        "NAMES", "LIST", "INVITE", "KICK", "PRIVMSG", "NOTICE", "MOTD", "LUSERS", "VERSION",
+        "STATS", "LINKS", "TIME", "ADMIN", "INFO", "WHO", "WHOIS", "WHOWAS", "TRACE", "AWAY",
+        "ISON", "USERHOST", "KILL", "WALLOPS", "REHASH", "DIE", "RESTART", "CONNECT", "SQUIT",
+        "SUMMON", "USERS", "SERVICE", "QUIT",
+    ];
+
+    /// What must hold for anything the server sends, whatever it was sent.
+    fn assert_well_formed(state: &mut ServerState, context: &str) {
+        for outbound in state.take_outbox() {
+            let line = &outbound.line;
+            assert!(line.len() <= limit_of_a_line(), "{context}: too long");
+            assert!(
+                !line.iter().any(|byte| matches!(byte, 0 | b'\r' | b'\n')),
+                "{context}"
+            );
+            let read = Message::parse(line).unwrap_or_else(|| panic!("{context}: {line:?}"));
+            let Command::Numeric(code) = read.command else {
+                continue;
+            };
+            let full = line.len() == limit_of_a_line();
+            if (400..600).contains(&code) && !full {
+                let expected = crate::numeric::standard_text(code).map(|(context, _)| context + 2);
+                assert!(read.text().contains(&b' '), "{context}: no text in {code}");
+                assert_eq!(
+                    Some(read.params.len()),
+                    expected,
+                    "{context}: {code} fields moved"
+                );
+            }
+        }
+    }
+
+    fn limit_of_a_line() -> usize {
+        crate::limit::MAX_LINE_BYTES
+    }
+
+    #[test]
+    fn every_command_survives_hostile_values_in_every_parameter() {
+        let ordinary = [&b"#room"[..], b"bob", b"x", b"y"];
+        let hostile = hostile_values();
+        for command in COMMANDS {
+            for as_operator in [false, true] {
+                for position in 0..ordinary.len() {
+                    for value in &hostile {
+                        let mut params: Vec<Vec<u8>> = ordinary[..=position]
+                            .iter()
+                            .map(|param| param.to_vec())
+                            .collect();
+                        params[position].clone_from(value);
+                        let mut state = server();
+                        if let Some(alice) = state.users.get_mut(&1) {
+                            alice.modes.oper = as_operator;
+                        }
+                        let context = format!("{command} {params:?}");
+                        let message = Message::new(Command::Named(command.to_owned()), params);
+                        state.handle(1, message, NOW);
+                        assert_well_formed(&mut state, &context);
+                        // Every index still agrees with every other one.
+                        assert_eq!(state.users.len(), state.users_by_nick.len(), "{context}");
+                        for (name, channel) in &state.channels {
+                            assert!(!channel.members.is_empty(), "{context}: empty channel");
+                            for member in channel.members.keys() {
+                                assert!(state.users[member].channels.contains(name), "{context}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn registration_survives_hostile_values_and_never_half_completes() {
+        for command in ["PASS", "NICK", "USER", "JOIN", "PRIVMSG", "OPER"] {
+            for value in hostile_values() {
+                let mut state = ServerState::new(config(), NOW, Vec::new()).unwrap();
+                state.connect(1, "::1", true, None, NOW).unwrap();
+                let message = Message::new(Command::Named(command.to_owned()), vec![value; 4]);
+                state.handle(1, message, NOW);
+                assert_well_formed(&mut state, command);
+                assert_eq!(state.user_count(), 0, "{command}");
+                assert!(!state.connection(1).unwrap().is_registered());
+            }
+        }
+    }
+
+    #[test]
+    fn only_registration_commands_work_before_registration() {
+        for command in COMMANDS {
+            let mut state = ServerState::new(config(), NOW, Vec::new()).unwrap();
+            state.connect(1, "192.0.2.1", true, None, NOW).unwrap();
+            let lines = run(&mut state, 1, &format!("{command} a b c d"));
+            let open = ["PASS", "NICK", "USER", "PING", "PONG", "ERROR", "QUIT"].contains(&command);
+            let refused = lines
+                .iter()
+                .any(|line| line.starts_with(":irc.test 451 * :"));
+            assert_eq!(refused, !open, "{command}: {lines:?}");
+        }
+    }
+
+    #[test]
+    fn unknown_commands_numerics_forged_prefixes_and_unknown_connections_do_nothing() {
+        assert!(command_spec("").is_none() && command_spec("join").is_none());
+        let mut state = server();
+        assert_eq!(
+            run(&mut state, 1, "NOSUCH x"),
+            [":irc.test 421 alice NOSUCH :Unknown command"]
+        );
+        assert!(run(&mut state, 1, "001 alice").is_empty());
+        assert!(run(&mut state, 1, ":bob JOIN #forged").is_empty());
+        assert!(run(&mut state, 99, "JOIN #ghost").is_empty());
+        assert_eq!(state.channel_count(), 1);
+    }
+
+    #[test]
+    fn a_refused_nickname_or_user_command_says_why() {
+        let mut state = server();
+        for (line, expected) in [
+            ("NICK", "431 alice :"),
+            ("NICK :", "432 alice * :"),
+            ("NICK 9lives", "432 alice 9lives :"),
+            ("NICK :two words", "432 alice two :"),
+            ("NICK waytoolongnick", "432 alice waytoolongnick :"),
+            ("NICK anonymous", "432 alice anonymous :"),
+            ("NICK BOB", "433 alice BOB :"),
+            ("USER a b c d", "462 alice :"),
+            ("PASS x", "462 alice :"),
+            ("PING", "409 alice :"),
+        ] {
+            let lines = run(&mut state, 1, line);
+            assert!(
+                lines[0].starts_with(&format!(":irc.test {expected}")),
+                "{line}: {lines:?}"
+            );
+            assert!(state.find_user("alice").is_some(), "{line}");
+        }
+        state.connect(9, "192.0.2.9", true, None, NOW).unwrap();
+        for line in [
+            "USER",
+            "USER a",
+            "USER a b c",
+            "USER : 0 * :x",
+            "USER a@b 0 * :x",
+        ] {
+            let lines = run(&mut state, 9, line);
+            assert!(
+                lines[0].starts_with(":irc.test 461 * USER :"),
+                "{line}: {lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn undeliverable_messages_are_explained_but_never_for_a_notice() {
+        let mut state = server();
+        run(&mut state, 1, "MODE #room +n");
+        for (rest, expected) in [
+            ("", "411 carol :"),
+            (" bob", "412 carol :"),
+            (" :", "412 carol :"),
+            (" ,,, :x", "411 carol :"),
+            (" a,b,c,d,e :x", "407 carol a,b,c,d,e :"),
+            (" nobody :x", "401 carol nobody :"),
+            (" #none :x", "403 carol #none :"),
+            (" #room :x", "404 carol #room :"),
+            (" !ABC12x :x", "403 carol !ABC12x :"),
+            (" $*.test :x", "481 carol :"),
+            (" bob@elsewhere.test :x", "402 carol elsewhere.test :"),
+            (" nobody@irc.test :x", "401 carol nobody@irc.test :"),
+            (" @irc.test :x", "401 carol @irc.test :"),
+            (" x!y@z :x", "401 carol x!y@z :"),
+            (" *!*@* :x", "407 carol *!*@* :"),
+        ] {
+            let lines = run(&mut state, 3, &format!("PRIVMSG{rest}"));
+            assert_eq!(lines.len(), 1, "{rest}: {lines:?}");
+            assert!(
+                lines[0].starts_with(&format!(":irc.test {expected}")),
+                "{rest}: {lines:?}"
+            );
+            assert!(
+                run(&mut state, 3, &format!("NOTICE{rest}")).is_empty(),
+                "{rest}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_operator_broadcast_needs_a_literal_top_level() {
+        let mut state = server();
+        state
+            .users
+            .values_mut()
+            .for_each(|user| user.modes.oper = true);
+        for (target, code) in [("$*", 413), ("$irc.*", 414), ("#*?", 413), ("#*.te?t", 414)] {
+            let lines = run(&mut state, 1, &format!("PRIVMSG {target} :x"));
+            assert!(
+                lines[0].starts_with(&format!(":irc.test {code} alice {target} :")),
+                "{lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_or_wrong_server_password_closes_the_connection() {
+        let mut config = config();
+        config.server.password_hash = Some(auth::hash_password("letmein").unwrap());
+        for (password, admitted) in [
+            (None, false),
+            (Some("wrong"), false),
+            (Some("letmein"), true),
+        ] {
+            let mut state = ServerState::new(config.clone(), NOW, Vec::new()).unwrap();
+            state.connect(1, "192.0.2.1", true, None, NOW).unwrap();
+            if let Some(password) = password {
+                run(&mut state, 1, &format!("PASS {password}"));
+            }
+            run(&mut state, 1, "NICK alice");
+            run(&mut state, 1, "USER alice 0 * :a");
+            assert_eq!(state.user_count() == 1, admitted, "{password:?}");
+            assert_eq!(state.should_close(1), !admitted, "{password:?}");
+        }
+    }
+
+    #[test]
+    fn a_flooding_client_is_ignored_but_can_still_quit() {
+        let mut config = config();
+        config.flood.enabled = true;
+        let mut state = ServerState::new(config, NOW, Vec::new()).unwrap();
+        state.connect(1, "192.0.2.1", true, None, NOW).unwrap();
+        let answered = (0..20)
+            .filter(|_| !run(&mut state, 1, "PING x").is_empty())
+            .count();
+        assert_eq!(answered, 5);
+        run(&mut state, 1, "QUIT");
+        assert!(state.connection(1).is_none());
+    }
+}
