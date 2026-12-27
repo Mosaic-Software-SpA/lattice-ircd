@@ -22,6 +22,9 @@ use crate::config::validate_account;
 /// The only client key algorithm this project accepts.
 pub const ALGORITHM: &str = "ML-DSA-65";
 
+/// Object identifier of ML-DSA-65, as a key type and as a signature algorithm.
+const ML_DSA_65_OID: &str = "2.16.840.1.101.3.4.3.18";
+
 /// Parsed facts about a client certificate.
 #[derive(Debug, Clone)]
 pub struct CertificateInfo {
@@ -184,7 +187,7 @@ pub fn inspect_certificate_pem(bytes: &[u8]) -> Result<CertificateInfo> {
         .parse_x509()
         .map_err(|error| anyhow::anyhow!("invalid certificate: {error}"))?;
     let algorithm = certificate.public_key().algorithm.algorithm.to_id_string();
-    if algorithm != "2.16.840.1.101.3.4.3.18" {
+    if algorithm != ML_DSA_65_OID {
         bail!("certificate public key is {algorithm}, not ML-DSA-65");
     }
     let common_name = certificate
@@ -265,12 +268,14 @@ pub fn days_remaining(not_after: SystemTime) -> i64 {
     }
 }
 
-/// Create a directory that only the current user can access.
+/// Create a directory that only the current user can access, or confirm that
+/// an existing one already is.
 ///
 /// # Errors
 ///
-/// Returns an error when the path exists as a non-directory, is a symlink, or
-/// cannot be created with restrictive permissions.
+/// Returns an error when the path exists as a non-directory, is a symlink, is
+/// accessible by other users, or cannot be created with restrictive
+/// permissions.
 pub fn create_private_directory(path: &Path) -> Result<()> {
     if path.exists() {
         let metadata = fs::symlink_metadata(path)
@@ -281,9 +286,23 @@ pub fn create_private_directory(path: &Path) -> Result<()> {
                 path.display()
             );
         }
-    } else {
-        fs::create_dir_all(path).with_context(|| format!("cannot create {}", path.display()))?;
+        // An existing directory is checked, never changed: the configuration
+        // path is user-supplied and may sit in a home directory or /tmp.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = metadata.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                bail!(
+                    "{} is accessible by other users (mode {mode:o}); keep the client \
+                     configuration in a dedicated directory with mode 0700",
+                    path.display()
+                );
+            }
+        }
+        return Ok(());
     }
+    fs::create_dir_all(path).with_context(|| format!("cannot create {}", path.display()))?;
     restrict_mode(path, 0o700)
 }
 
@@ -409,6 +428,30 @@ fn restrict_mode(path: &Path, mode: u32) -> Result<()> {
     Ok(())
 }
 
+/// Check that `ca` issued and signed `certificate`.
+///
+/// # Errors
+///
+/// Returns an error when either certificate cannot be parsed, the issuer name
+/// differs, or the signature is not a valid ML-DSA-65 signature by the CA.
+pub fn verify_issued_by(certificate: &CertificateInfo, ca: &CertificateInfo) -> Result<()> {
+    let (_, issued) = x509_parser::parse_x509_certificate(&certificate.der)
+        .map_err(|error| anyhow::anyhow!("invalid certificate: {error}"))?;
+    let (_, issuer) = x509_parser::parse_x509_certificate(&ca.der)
+        .map_err(|error| anyhow::anyhow!("invalid CA certificate: {error}"))?;
+    if issued.issuer().as_raw() != issuer.subject().as_raw() {
+        bail!("the certificate names a different issuer");
+    }
+    if issued.signature_algorithm.algorithm.to_id_string() != ML_DSA_65_OID {
+        bail!("the certificate is not signed with ML-DSA-65");
+    }
+    verify_signature(
+        &ca.public_key,
+        issued.tbs_certificate.as_ref(),
+        issued.signature_value.data.as_ref(),
+    )
+}
+
 /// Verify an ML-DSA-65 possession signature.
 ///
 /// # Errors
@@ -465,6 +508,47 @@ mod tests {
                 .chars()
                 .all(|c| c.is_ascii_hexdigit() && !c.is_uppercase())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_directory_is_never_made_private_behind_the_users_back() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Pointing --config at a file in a shared directory (a home
+        // directory, /tmp) must not change that directory's permissions.
+        let directory = tempfile::tempdir().unwrap();
+        let shared = directory.path().join("shared");
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let error = create_private_directory(&shared).unwrap_err();
+        assert!(
+            error.to_string().contains("accessible by other users"),
+            "{error}"
+        );
+        let mode = fs::metadata(&shared).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_owner_only_directory_is_accepted_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let private = directory.path().join("private");
+        fs::create_dir(&private).unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+        create_private_directory(&private).unwrap();
+    }
+
+    #[test]
+    fn a_file_in_place_of_the_private_directory_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("not-a-directory");
+        fs::write(&file, b"x").unwrap();
+        assert!(create_private_directory(&file).is_err());
     }
 
     #[test]

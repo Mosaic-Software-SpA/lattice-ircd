@@ -53,6 +53,25 @@ pub struct ImportOutcome {
 /// certificate does not match the key, or any destination cannot be written.
 pub fn import(request: &ImportRequest) -> Result<ImportOutcome> {
     validate_account(&request.account)?;
+    // Everything the user typed is checked before the first file is written,
+    // so a typo cannot leave a credential installed without a configuration.
+    let certificate_name = format!("{}.pem", request.account);
+    let key_name = format!("{}-key.pem", request.account);
+    let config = ClientConfig {
+        account: request.account.clone(),
+        server: request.server.clone(),
+        registrar: request.registrar.clone(),
+        listen: crate::config::DEFAULT_LISTEN.to_owned(),
+        certificate: certificate_name.clone(),
+        private_key: key_name.clone(),
+        ca: "ca.pem".to_owned(),
+        renew_before_days: crate::config::DEFAULT_RENEW_BEFORE_DAYS,
+        check_interval_hours: crate::config::DEFAULT_CHECK_INTERVAL_HOURS,
+        max_connections: crate::config::DEFAULT_MAX_CONNECTIONS,
+        openssl: "openssl".to_owned(),
+        local_password: None,
+    };
+    config.validate()?;
     let config_dir = config_directory(&request.config_path)?;
     create_private_directory(&config_dir)?;
 
@@ -64,8 +83,6 @@ pub fn import(request: &ImportRequest) -> Result<ImportOutcome> {
         bail!("the CA certificate has no common name");
     }
 
-    let certificate_name = format!("{}.pem", request.account);
-    let key_name = format!("{}-key.pem", request.account);
     let certificate_path = config_dir.join(&certificate_name);
     let key_path = config_dir.join(&key_name);
     let ca_path = config_dir.join("ca.pem");
@@ -89,20 +106,6 @@ pub fn import(request: &ImportRequest) -> Result<ImportOutcome> {
     write_atomic(&key_path, &key_pem, 0o600)?;
     write_atomic(&ca_path, &ca_pem, 0o644)?;
 
-    let config = ClientConfig {
-        account: request.account.clone(),
-        server: request.server.clone(),
-        registrar: request.registrar.clone(),
-        listen: crate::config::DEFAULT_LISTEN.to_owned(),
-        certificate: certificate_name,
-        private_key: key_name,
-        ca: "ca.pem".to_owned(),
-        renew_before_days: crate::config::DEFAULT_RENEW_BEFORE_DAYS,
-        check_interval_hours: crate::config::DEFAULT_CHECK_INTERVAL_HOURS,
-        max_connections: crate::config::DEFAULT_MAX_CONNECTIONS,
-        openssl: "openssl".to_owned(),
-    };
-    config.validate()?;
     write_config(&request.config_path, &config)?;
 
     Ok(ImportOutcome {
@@ -178,13 +181,18 @@ mod tests {
     use super::*;
 
     fn require_mldsa() -> bool {
-        Command::new("openssl")
+        let available = Command::new("openssl")
             .args(["list", "-signature-algorithms"])
             .output()
             .is_ok_and(|output| {
                 output.status.success()
                     && String::from_utf8_lossy(&output.stdout).contains("ML-DSA-65")
-            })
+            });
+        assert!(
+            available || std::env::var_os("IRCD_REQUIRE_PQ_TESTS").is_none(),
+            "needs OpenSSL with ML-DSA support; IRCD_REQUIRE_PQ_TESTS forbids skipping"
+        );
+        available
     }
 
     fn self_signed(directory: &Path, name: &str) -> (PathBuf, PathBuf) {
@@ -247,6 +255,51 @@ mod tests {
                 .mode()
                 & 0o777;
             assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn a_bad_server_or_registrar_is_refused_before_any_credential_is_written() {
+        if !require_mldsa() {
+            eprintln!("SKIP: needs OpenSSL with ML-DSA support");
+            return;
+        }
+        let source = tempfile::tempdir().unwrap();
+        let (cert, key) = self_signed(source.path(), "alice");
+        let (ca, _) = self_signed(source.path(), "Test CA");
+        for (server, registrar) in [
+            ("irc.example.com:6697", "http://register.example.com"),
+            ("irc.example.com:notaport", "https://register.example.com"),
+            ("bad host:6697", "https://register.example.com"),
+            ("irc_bad!host:6697", "https://register.example.com"),
+            (
+                "irc.example.com:6697",
+                "https://user:pw@register.example.com",
+            ),
+        ] {
+            let destination = tempfile::tempdir().unwrap();
+            let config_path = destination.path().join("client/client.toml");
+            let request = ImportRequest {
+                account: "alice".to_owned(),
+                server: server.to_owned(),
+                registrar: registrar.to_owned(),
+                certificate: cert.clone(),
+                private_key: key.clone(),
+                ca: ca.clone(),
+                config_path,
+                force: false,
+            };
+            assert!(
+                import(&request).is_err(),
+                "{server} {registrar} was accepted"
+            );
+            let written: Vec<_> = fs::read_dir(destination.path().join("client"))
+                .map(|entries| entries.map(|entry| entry.unwrap().file_name()).collect())
+                .unwrap_or_default();
+            assert!(
+                written.is_empty(),
+                "{server} {registrar} left {written:?} behind"
+            );
         }
     }
 

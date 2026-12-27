@@ -22,12 +22,19 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs
 use tokio_rustls::{TlsAcceptor, rustls::ServerConfig};
 
 fn require_mldsa() -> bool {
-    Command::new("openssl")
+    let available = Command::new("openssl")
         .args(["list", "-signature-algorithms"])
         .output()
         .is_ok_and(|output| {
             output.status.success() && String::from_utf8_lossy(&output.stdout).contains("ML-DSA-65")
-        })
+        });
+    // A missing ML-DSA implementation is a skip by default, but a failure
+    // when the CI gauntlet demands post-quantum coverage.
+    assert!(
+        available || std::env::var_os("IRCD_REQUIRE_PQ_TESTS").is_none(),
+        "needs OpenSSL with ML-DSA support; IRCD_REQUIRE_PQ_TESTS forbids skipping"
+    );
+    available
 }
 
 fn unix_now() -> i64 {
@@ -137,12 +144,46 @@ async fn respond(stream: &mut tokio_rustls::server::TlsStream<tokio::net::TcpStr
     stream.flush().await.unwrap();
 }
 
+struct Renewal {
+    outcome: anyhow::Result<lattice_client::renew::RenewOutcome>,
+    /// Fingerprint of the certificate the registrar returned.
+    issued: String,
+    /// The installed certificate after the attempt.
+    installed: String,
+    /// The certificate installed before the attempt.
+    original: String,
+}
+
 #[tokio::test]
 async fn a_client_renews_its_certificate_when_the_registrar_is_mounted_under_a_path_prefix() {
     if !require_mldsa() {
         eprintln!("SKIP: needs OpenSSL with ML-DSA support");
         return;
     }
+    let renewal = renew_with(false).await;
+    let outcome = renewal.outcome.unwrap();
+    assert_eq!(outcome.fingerprint, renewal.issued);
+    assert!(outcome.not_after > SystemTime::now() + Duration::from_secs(29 * 86_400));
+    assert!(renewal.installed.contains("BEGIN CERTIFICATE"));
+    assert_ne!(renewal.installed, renewal.original);
+}
+
+#[tokio::test]
+async fn a_renewed_certificate_the_pinned_ca_did_not_sign_is_refused_and_not_installed() {
+    if !require_mldsa() {
+        eprintln!("SKIP: needs OpenSSL with ML-DSA support");
+        return;
+    }
+    // Same account, same key, same issuer name and the pinned CA in the
+    // response: only the signature gives the impostor away.
+    let renewal = renew_with(true).await;
+    let error = format!("{:#}", renewal.outcome.unwrap_err());
+    assert!(error.contains("not signed by the pinned CA"), "{error}");
+    assert_eq!(renewal.installed, renewal.original);
+}
+
+/// Run one renewal; `impostor` signs with another CA of the same name.
+async fn renew_with(impostor: bool) -> Renewal {
     let directory = tempfile::tempdir().unwrap();
     let ca_dir = directory.path().join("ca");
     ircd_cert::init_ca(&ca_dir, "Renewal Test CA", 1).unwrap();
@@ -151,7 +192,13 @@ async fn a_client_renews_its_certificate_when_the_registrar_is_mounted_under_a_p
     let (acceptor, server_pem) = server_config();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let ca_dir_for_server = ca_dir.clone();
+    let ca_dir_for_server = if impostor {
+        let other = directory.path().join("other-ca");
+        ircd_cert::init_ca(&other, "Renewal Test CA", 1).unwrap();
+        other
+    } else {
+        ca_dir.clone()
+    };
     let credential_for_server = ClientCredential {
         key: SigningKey::<MlDsa65>::from_seed(&[21_u8; 32].into()),
         spki_pem: credential.spki_pem.clone(),
@@ -224,6 +271,11 @@ async fn a_client_renews_its_certificate_when_the_registrar_is_mounted_under_a_p
 
     let config_dir = directory.path().join("client");
     fs::create_dir_all(&config_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     fs::write(config_dir.join("alice.pem"), &credential.certificate_pem).unwrap();
     fs::write(
         config_dir.join("alice-key.pem"),
@@ -256,6 +308,7 @@ async fn a_client_renews_its_certificate_when_the_registrar_is_mounted_under_a_p
         check_interval_hours: 6,
         max_connections: 8,
         openssl: "openssl".to_owned(),
+        local_password: None,
     };
 
     let certificate: ureq::tls::Certificate<'static> =
@@ -270,12 +323,11 @@ async fn a_client_renews_its_certificate_when_the_registrar_is_mounted_under_a_p
         move || lattice_client::renew::renew_now_with_agent(&config, &directory, &agent)
     })
     .await
-    .unwrap()
     .unwrap();
-    let expected_fingerprint = server.await.unwrap().unwrap();
-    assert_eq!(outcome.fingerprint, expected_fingerprint);
-    assert!(outcome.not_after > SystemTime::now() + Duration::from_secs(29 * 86_400));
-    let renewed = fs::read_to_string(config_dir.join("alice.pem")).unwrap();
-    assert!(renewed.contains("BEGIN CERTIFICATE"));
-    assert_ne!(renewed, credential.certificate_pem);
+    Renewal {
+        outcome,
+        issued: server.await.unwrap().unwrap(),
+        installed: fs::read_to_string(config_dir.join("alice.pem")).unwrap(),
+        original: credential.certificate_pem,
+    }
 }
