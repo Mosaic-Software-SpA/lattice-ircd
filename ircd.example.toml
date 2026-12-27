@@ -35,7 +35,8 @@ registration_timeout_s = 60
 nick_delay_s = 60
 
 [access]
-# Host masks matched against the numeric peer address.
+# Host masks matched against the numeric peer address. The list must not be
+# empty: an empty list is refused at load time rather than read as "everyone".
 allow = ["*"]
 deny = []
 max_connections_per_ip = 5

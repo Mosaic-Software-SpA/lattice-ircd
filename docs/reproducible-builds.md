@@ -36,20 +36,26 @@ The `aur-bin` workflow writes `SHA256SUMS` for both binaries into the prebuilt
 payload before attaching it to the GitHub Release. The payload archive is
 written with sorted entries and fixed ownership and mtimes, so identical
 binaries produce an identical asset checksum on every run. To verify a
-downloaded payload against a local rebuild:
+downloaded payload:
 
 ```bash
-scripts/reproducible-build.sh
 sha256sum -c SHA256SUMS
 ```
 
-The second command must run inside the extracted payload directory. The hashes
-depend on the release tag; do not compare hashes from different releases.
+Run it inside the extracted payload directory. This confirms the binaries in
+the archive are the ones the workflow built; it does not compare them with a
+local rebuild. The payload is compiled in an Arch Linux container with that
+distribution's current Rust, so `scripts/reproducible-build.sh` on another
+toolchain is not expected to print the same hashes. To reproduce a payload,
+rebuild inside the same container image and package versions, at the release
+tag. The hashes depend on the release tag; do not compare hashes from
+different releases.
 
 ## Limits
 
-Reproducibility is guaranteed for the pinned Rust toolchain, the committed
-`Cargo.lock`, and the build environment used by the workflow. Distribution
+The `reproducible` workflow shows that two builds with the pinned Rust
+toolchain, the committed `Cargo.lock`, and one build environment are
+identical. It does not build the published payloads. Distribution
 packages may compile with a different Rust version, C compiler, linker, or
 `makepkg.conf` flags (for example LTO), so an AUR rebuild is not expected to
 match the release payload byte for byte. The source tarball checksum is
@@ -67,6 +73,8 @@ packaging-only commits.
 The `aur-bin` workflow publishes `lattice-ircd-<version>.tar.gz` when it is
 triggered by a `v*` tag and prints its SHA-256 in the job summary. The
 `lattice-ircd` AUR PKGBUILD must use that checksum, because the archive the
-PKGBUILD downloads is the one the workflow published. Manual
-`workflow_dispatch` runs deliberately do not overwrite the source asset, so a
-retry cannot change a checksum that AUR already trusts.
+PKGBUILD downloads is the one the workflow published. A manual
+`workflow_dispatch` run must be started from the tagged commit (the workflow
+refuses any other) and re-uploads the assets while the release is still a
+draft; the archive is deterministic, so a retry produces the same checksum.
+Once the release is published the workflow refuses to touch it.

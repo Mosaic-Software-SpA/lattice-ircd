@@ -16,6 +16,12 @@ registrar = "https://irc.mosiac.software/register"
 # any non-loopback address.
 listen = "127.0.0.1:6667"
 
+# Optional password that a local IRC client must send as its server password
+# (`PASS`) before the bridge connects it. Loopback is reachable by every user
+# and process on this machine; without a password any of them can use this
+# account's certificate. 16 to 128 printable ASCII characters, no spaces.
+# local_password = "choose-a-long-random-value"
+
 certificate = "alice.pem"
 private_key = "alice-key.pem"
 ca = "ca.pem"

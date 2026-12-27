@@ -8,6 +8,8 @@
 
 [signer]
 # Signer-owned state. Directory mode 0700; database mode 0600.
+# The packaged systemd unit only allows /var/lib/lattice-signer; use
+# "/var/lib/lattice-signer/signer.db" there.
 database = "/var/db/lattice-signer/signer.db"
 
 # Dedicated directory owned by the signer user, mode 0700. Keeping the CA out
@@ -15,11 +17,13 @@ database = "/var/db/lattice-signer/signer.db"
 ca_dir = "/etc/lattice-signer/ca"
 
 # Socket consumed by the web service. Put it in a setgid directory owned by
-# the signer and grouped to the web service, for example:
-#   install -d -o _lattice_signer -g _lattice_registrar -m 2770 /var/run/lattice-registrar
+# the signer and grouped to the web service (the signer refuses a
+# group-writable directory), for example:
+#   install -d -o _lattice_signer -g _lattice_registrar -m 2750 /var/run/lattice-registrar
 socket = "/var/run/lattice-registrar/signer.sock"
 
-# OpenSSL used only to verify an administrator's imported certificate.
+# OpenSSL used for every certificate the signer issues and to verify an
+# administrator's imported certificate. It needs ML-DSA-65 (OpenSSL 3.5+).
 # OpenBSD: /usr/local/bin/eopenssl35 (or an `openssl` shim earlier in PATH).
 # Linux/FreeBSD: openssl.
 openssl = "openssl"

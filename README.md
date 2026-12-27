@@ -122,7 +122,10 @@ lattice-client run
 
 Point Halloy or another IRC client at `127.0.0.1:6667` with TLS disabled. The
 loopback hop never leaves the machine; the server still sees mandatory PQ
-mutual TLS. See [`docs/client-access.md`](docs/client-access.md) for the
+mutual TLS. Loopback is reachable by every local user, so on a shared machine
+set `local_password` in the client configuration and enter it as the server
+password in the IRC client; the bridge then refuses any local connection that
+does not send it. See [`docs/client-access.md`](docs/client-access.md) for the
 socat/OpenSSL fallback and the direct-connection configuration.
 
 A failure to connect almost always means one of: the client sent no certificate,
@@ -143,9 +146,9 @@ See `ircd.example.toml` for a complete annotated file. The tables are:
 | --- | --- |
 | `[server]` | Name (must contain a dot), description, network, MOTD path, optional registration password hash, `DIE`/`RESTART` gates |
 | `[limits]` | Nick/channel/mask/target caps, send queue bytes, PING and registration timeouts, KILL nickname delay |
-| `[access]` | Allow/deny host masks and the per-IP connection cap |
+| `[access]` | Allow/deny host masks (an empty allow list is refused, not read as "everyone") and the per-IP connection cap |
 | `[tls]` | Plaintext opt-in, mandatory client certificates, handshake timeout, inline and file-based revocation fingerprints |
-| `[flood]` | Token-bucket rate/burst and operator exemption |
+| `[flood]` | Token-bucket rate/burst (finite, positive) and operator exemption |
 | `[[listen]]` | Bind address/port; a TLS listener requires `cert_file`, `key_file`, `client_ca_file` |
 | `[[operator]]` | Operator name, host mask, Argon2id hash |
 | `[admin]` | Contact details returned by `ADMIN` |
@@ -227,7 +230,7 @@ cargo build --release
 Tests that need ML-DSA certificates skip with an explicit message when the system
 OpenSSL predates ML-DSA. Set `IRCD_REQUIRE_PQ_TESTS=1` to turn that skip into a
 failure; the dedicated CI job does so on a toolchain that supports ML-DSA.
-The full 166-test suite and a live PQ mutual-TLS session were verified natively
+The full test suite (166 tests at the time) and a live PQ mutual-TLS session were verified natively
 on OpenBSD 8.0/amd64 (packaged Rust 1.98.1 with `--ignore-rust-version`, and a
 source-built Rust 1.100.0 without it) and FreeBSD 15.1/amd64 (pinned Rust
 1.100.0); see ADR 0004 and [`docs/bsd-rust-1.100.md`](docs/bsd-rust-1.100.md).
