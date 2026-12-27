@@ -106,7 +106,7 @@ certificate installation every few months.
   deployment. Logical isolation (separate users, no network in the signer)
   mitigates but does not eliminate a host-root compromise. High-assurance
   deployments should move the signer to a dedicated host or HSM.
-- Revocation is explicit: `lattice-signer revoke <account>` records the
+- Revocation is explicit: `lattice-signer revoke --name <account>` records the
   fingerprint and appends it to the IRC revocation file; an operator must run
   `REHASH` for the running server to reload it. Automatic propagation is out of
   scope for v1.

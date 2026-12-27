@@ -97,7 +97,9 @@ gh api --method PUT \
   "patterns_allowed": [
     "dtolnay/rust-toolchain@*",
     "Swatinem/rust-cache@*",
-    "taiki-e/install-action@*"
+    "taiki-e/install-action@*",
+    "vmactions/freebsd-vm@*",
+    "vmactions/openbsd-vm@*"
   ]
 }
 JSON

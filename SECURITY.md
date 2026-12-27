@@ -46,8 +46,8 @@ The server protects:
   work. The public web process holds no CA key. The isolated signer enforces
   one-time challenges, account uniqueness, a global cap, and a minimum renewal
   interval. IP addresses are stored only as salted hashes. See
-  [`docs/registration.md`](registration.md) and
-  [`docs/adr/0005-public-registration.md`](adr/0005-public-registration.md).
+  [`docs/registration.md`](docs/registration.md) and
+  [`docs/adr/0005-public-registration.md`](docs/adr/0005-public-registration.md).
 - **Availability under abuse** — per-connection flood token bucket, send-queue
   byte cap, per-IP connection cap, registration/PING/handshake timeouts, and
   bounded parser/state limits.
@@ -71,7 +71,7 @@ Out of scope:
 
 Every change runs `cargo deny check` in CI, which includes the RustSec advisory
 database. The most recent full review is
-[`docs/security/dependency-audit-2026-12-07.md`](security/dependency-audit-2026-12-07.md):
+[`docs/security/dependency-audit-2026-12-07.md`](docs/security/dependency-audit-2026-12-07.md):
 the 0.2.0 graph (registration, signer, client, WASM UI) had no known
 advisories, yanked or unmaintained crates, or disallowed licenses. Treat that
 report as a point-in-time review and repeat it whenever the lockfile changes.

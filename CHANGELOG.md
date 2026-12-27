@@ -34,8 +34,84 @@ All notable changes to this project are documented here. The format follows
 - CI: wasm-target clippy, `wasm-pack` build, and a Node/OpenSSL smoke test for
   browser keygen, signing, SPKI export, and proof of work.
 
+- Session takeover by client certificate (ADR 0006): registering with a
+  certificate that already owns a session replaces the stale session, and
+  TCP keepalive detects dead peers sooner.
+- `lattice-client`: optional `local_password`. When set, a local IRC client
+  must send it as `PASS` before the bridge opens an upstream connection; the
+  bridge warns at start-up when it is unset.
+- `lattice-ircd --healthcheck`: exits 0 only when every configured listener
+  accepts a connection; the container `HEALTHCHECK` uses it.
+- The signer deletes portal accounts and certificate records 30 days after
+  expiry and abandoned registrations after an hour, as the acceptable use
+  policy promises. Revoked and imported accounts are kept.
+- `packaging/sysusers/lattice-registrar.conf` for the signer and web accounts.
+- `scripts/check-version-bump.sh` and `scripts/check-aur-checksums.sh`, both
+  run in CI.
+
 ### Changed
 
+- `REHASH` now reloads the TLS certificate, key and client CA, and immediately
+  disconnects sessions whose certificate is on the reloaded denylist. A reload
+  that fails keeps the previous configuration.
+- `RESTART` ends the process with a failure status so a supervisor with
+  `Restart=on-failure` starts it again; `DIE` still exits 0. A failed server
+  actor also exits non-zero.
+- `lattice-signer revoke` denylists every unexpired certificate of the account
+  (not only the latest), prints each fingerprint, writes the denylist before
+  marking the account, and can be re-run after a failure.
+- A new challenge for an account replaces its oldest outstanding one instead
+  of being refused once five are pending.
+- `PONG` replies are `PONG <server> <token>` (previously the reverse).
+- `NICK`, `WHOIS` and `WHOWAS` without a parameter reply 431; `AWAY :` clears
+  the away state (305); a nick change that differs only in case is applied;
+  `MODE -l` takes no argument; `WHO` reports the server name; a user's quit
+  text is prefixed `Quit: `; `STATUSMSG` is no longer advertised.
+- `NAMES`, `WHO`, `TRACE` and `LIST` no longer reveal secret or private
+  channels, their members, or invisible users to outsiders.
+- Anonymous (`+a`) channels hide the actor of JOIN, PART, TOPIC, KICK and
+  MODE and never relay QUIT or NICK.
+- Ban, exception and invite masks are stored in canonical `nick!user@host`
+  form and match case-insensitively. `INVITE` overrides `+i` or a ban only
+  when sent by a channel operator.
+- `MODE` errors are reported instead of ignored: 472 for an unknown channel
+  mode, 441/401 for a target that is not in the channel or does not exist, 467
+  when a key is already set, 478 for a full mask list and 461 for a missing
+  argument. A user `MODE` reply lists only what changed, and `CHANMODES` in 005
+  matches the modes the server accepts.
+- `NAMES` replies (353) separate the channel symbol from the channel name, so
+  clients can read the user list. Error and end-of-list replies carry the text
+  RFC 2812 specifies, `TRACE` lines are labelled, and 221 starts with `+`.
+- A secret or private channel answers outsiders like one that does not exist.
+- Comma lists in `JOIN`, `PART`, `NAMES` and `WHOIS` are capped; the first
+  dropped entry is reported with 407.
+- `OPER` reports a host mismatch (491) only after a correct password, so
+  operator names cannot be probed.
+- On shutdown every client is sent `ERROR :Server shutting down`, and the
+  process waits up to two seconds for each stage of closing connections.
+- Certificate serial numbers are random. Issuance no longer uses `ca.srl`, so
+  parallel runs cannot fail or reuse a number.
+- Account names that differ only in case can no longer be registered
+  separately.
+- The registration web service handles at most 128 requests at once and
+  abandons one after 45 seconds.
+- FreeBSD: `ircd_config` in `rc.conf` selects the configuration file.
+- Releases: one job creates the draft, publishing also waits for the
+  reproducible-build check, and CI verifies the FreeBSD `rustup-init` download.
+- One `MODE` line applies at most 12 changes; changes that alter nothing are
+  not broadcast.
+- Configuration: `[access] allow = []` and non-finite `[flood]` values are
+  refused at load time.
+- `lattice-client` refuses a configuration directory that other users can
+  access instead of changing its permissions, validates the server host and
+  registrar before writing an imported credential, never follows HTTP
+  redirects during renewal, and keeps running after a failed `accept`.
+- `ircd-cert` removes the key it generated when issuance fails, so the
+  command can be retried.
+- CI: the version check compares the actual workspace version, requires a
+  matching changelog section and skips Dependabot; the wasm job cross-checks
+  the browser signature with OpenSSL; Docker pull-request builds no longer
+  hold a registry write token; manual release runs must start from the tag.
 - The manual loopback bridge is now the documented fallback; `lattice-client`
   is the recommended client for long-lived sessions.
 - The registration signer calls the `ircd-cert` library directly instead of
@@ -49,8 +125,40 @@ All notable changes to this project are documented here. The format follows
 - IP addresses are stored only as salted hashes for rate limiting.
 - The client pins the CA across renewals and refuses unsolicited CA rotation.
 - The web socket directory is group read/execute, not group write.
+- The TLS stack verifies and loads ML-DSA-65 credentials only. A classical or
+  ML-DSA-44/87 certificate from the trusted CA is refused during the
+  handshake, and a non-ML-DSA-65 key is refused at load time.
+- `lattice-client` verifies that a renewed certificate is signed by the pinned
+  CA before replacing the working one.
+- Revocation is checked for every certificate a client presents, not only its
+  own.
+- Connection events use a bounded queue, so a flooding peer is throttled
+  instead of growing server memory. Unfinished TLS handshakes are capped per
+  address and overall.
+- A caller over its own registration rate limit can no longer consume the
+  shared global budget; rejected attempts change no counter.
+- Concurrent renewals for one account issue exactly one certificate.
+- Nickname history, nickname reservations and operator-failure records are
+  bounded and expire. Operator lockout is keyed by certificate, not nickname.
+- The registration timeout runs from connection time and cannot be extended
+  by sending commands.
+- Lines containing an embedded CR or LF are rejected instead of relayed.
+- The registrar uses the last `X-Forwarded-For` entry (the one the trusted
+  proxy appended) and caches signer health for five seconds.
+
+### Fixed
+
+- OpenBSD build with `-D warnings`: keepalive constants unused on that
+  platform are no longer compiled there.
+- AUR recipes pin the current checksum of `lattice-ircd.service`.
+- The SysV registrar script no longer takes ownership of the signer's socket
+  directory; the SysV and OpenBSD signer scripts create it at start.
+- `signer.example.toml` documented mode `2770` for the socket directory, which
+  the signer refuses; it is `2750`.
 
 ## [0.1.4] - 2026-12-06
+
+Not tagged separately; these fixes are released as part of 0.2.0.
 
 ### Fixed
 
@@ -132,23 +240,6 @@ All notable changes to this project are documented here. The format follows
   for secure settings, branch protection, and release-tag protection.
 - `scripts/reproducible-build.sh` and the `reproducible` workflow: two isolated
   release builds are compared byte for byte.
-
-### Fixed
-
-- The `aur-bin` workflow no longer fails in the Arch container on git's dubious
-  ownership check; `gh release` commands now pass `--repo` and do not depend on
-  local git discovery.
-
-## [Unreleased]
-
-### Changed
-
-- The project is named **Lattice**. Distribution packages install
-  `lattice-ircd` and `lattice-ircd-cert`; the Cargo workspace and source
-  targets remain `ircd`/`ircd-cert`.
-
-### Added
-
 - A `lattice-ircd-bin` AUR package and `aur-bin` GitHub workflow that builds and
   tests release binaries on a tag, publishes the prebuilt payload, and runs
   `makepkg` for the binary package.
@@ -164,8 +255,17 @@ All notable changes to this project are documented here. The format follows
   covers registration, messaging, channels, modes, queries, operator commands,
   rehash, and shutdown with real post-quantum mutual-TLS clients.
 
+### Changed
+
+- The project is named **Lattice**. Distribution packages install
+  `lattice-ircd` and `lattice-ircd-cert`; the Cargo workspace and source
+  targets remain `ircd`/`ircd-cert`.
+
 ### Fixed
 
+- The `aur-bin` workflow no longer fails in the Arch container on git's dubious
+  ownership check; `gh release` commands now pass `--repo` and do not depend on
+  local git discovery.
 - Refreshed the lockfile to the latest semver-compatible transitive crates
   (`cc` 1.13.0, `find-msvc-tools` 0.1.17).
 - Replies queued immediately before a fail-closed disconnect (for example

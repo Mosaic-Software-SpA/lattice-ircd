@@ -236,9 +236,19 @@ fail the handshake even with the correct certificate paths.
   per device; sharing one certificate makes the devices displace each other.
 - The bridge listener must remain bound to `127.0.0.1`. Binding it to
   `0.0.0.0` exposes a plaintext credential-bearing endpoint to the network.
-- Any process running as the same local user can connect to the bridge and use
-  the client certificate. Use a dedicated client certificate, not a shared or
-  server credential, and do not run the bridge on a multi-user host.
+- Loopback is not private to one user: without a bridge password, **any
+  process of any local user** can connect to the bridge and use the client
+  certificate. Set `local_password` in the client configuration (16 to 128
+  printable ASCII characters) and enter the same value as the "server
+  password" in the IRC client. The bridge then requires `PASS <password>` as
+  the first line, checks it in constant time, never forwards it, and opens no
+  upstream connection for a client that does not send it. The password crosses
+  loopback in plaintext, so it stops other local users but not root or a
+  process that can read the configuration file. On a multi-user host, set it.
+- The client keeps its configuration and credential in a directory only the
+  owner can enter (mode `0700`). It creates that directory if it is missing,
+  but it never changes the permissions of an existing one: pointing `--config`
+  at a file in a shared directory is refused with an error.
 - The CA private key must never be placed on the IRC server or the client. The
   optional registration signer holds it in a separate, networkless process; the
   client needs only its own certificate/key and `ca.pem`.

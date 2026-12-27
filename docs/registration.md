@@ -70,15 +70,18 @@ Binaries:
 
 This is the deployment the project owner chose: the portal is on the same host
 as the IRC listener, and the CA key remains on that host. The web and signer
-processes are separated by user, Unix socket, and network namespace. For a
+processes are separated by user and Unix socket (OpenBSD has no network
+namespaces; the signer simply opens no network socket, and under systemd it
+additionally runs with `PrivateNetwork=true`). For a
 higher-assurance deployment, see **Separate signing host** below.
 
 ### 1. Accounts and directories
 
 ```sh
+groupadd _lattice_signer
 groupadd _lattice_registrar
-useradd -c "Lattice signer" -d /var/db/lattice-signer -g _lattice_registrar \
-  -s /sbin/nologin _lattice_signer
+useradd -c "Lattice signer" -d /var/db/lattice-signer -g _lattice_signer \
+  -G _lattice_registrar -s /sbin/nologin _lattice_signer
 useradd -c "Lattice registrar" -d /var/db/lattice-registrar -g _lattice_registrar \
   -s /sbin/nologin _lattice_registrar
 
@@ -106,8 +109,8 @@ chmod 700 /etc/lattice-signer/ca
 chmod 600 /etc/lattice-signer/ca/ca-key.pem
 ```
 
-Only the signer user may read the CA key. The signer keeps `ca.srl` in the same
-directory, so that directory is writable by the signer even though the key
+Only the signer user may read the CA key. Issuing writes a short-lived
+extension file in the same directory, so that directory is writable by the signer even though the key
 itself is `0600`. The web and IRC server run as different users and cannot read
 it.
 
@@ -276,9 +279,17 @@ is down.
 ## systemd and SysV init
 
 Linux service files are under `packaging/systemd/` and `packaging/init.d/`.
-Install `packaging/tmpfiles/lattice-registrar.conf` in `/etc/tmpfiles.d/` (or
-create `/run/lattice-registrar` as a `2750` directory owned by
-`lattice-signer:lattice-registrar`), then:
+Create the service accounts with `packaging/sysusers/lattice-registrar.conf`
+(`systemd-sysusers`), or by hand: users `lattice-signer` and
+`lattice-registrar`, each with its own group, and `lattice-signer` also a
+member of `lattice-registrar`. Install
+`packaging/tmpfiles/lattice-registrar.conf` in `/etc/tmpfiles.d/` (or create
+`/run/lattice-registrar` as a `2750` directory owned by
+`lattice-signer:lattice-registrar`; the SysV signer script creates it at every
+start). The units confine state to `/var/lib/lattice-signer` and
+`/var/lib/lattice-registrar`, so set `database` to a path under those
+directories and the socket to `/run/lattice-registrar/signer.sock` in both
+configuration files. Then:
 
 ```sh
 systemctl daemon-reload
@@ -321,7 +332,8 @@ The signer's only interface is a Unix socket. To move it to another host:
    same `CertificateIssuer` trait so validation remains in Rust.
 
 The default same-host deployment is a deliberate tradeoff: it isolates the CA
-key by user, socket, and network namespace but does not survive host root
+key by user and socket (plus a private network namespace under systemd) but
+does not survive host root
 compromise.
 
 ## API
@@ -472,9 +484,14 @@ lattice-signer --config /etc/lattice-registrar/signer.toml stats
 lattice-signer --config /etc/lattice-registrar/signer.toml revoke --name alice
 ```
 
-Revocation sets the account to `revoked`, refuses future challenges, and
-appends the fingerprint to `revocation_file`. The IRC server does not watch the
-file: run the operator `REHASH` command to reload the denylist. The account
+Revocation appends the fingerprint of every unexpired certificate the account
+was issued (not only the latest: a renewed-away certificate stays valid until
+it expires) to `revocation_file`, then sets the account to `revoked` and
+refuses future challenges. The command prints each fingerprint it denylisted.
+If the file cannot be written the account stays active and the command fails;
+run it again, it is idempotent. The IRC server does not watch the file: run
+the operator `REHASH` command, which reloads the denylist and immediately
+disconnects any session using a revoked certificate. The account
 name cannot be re-registered publicly after revocation; an administrator can
 re-import a new certificate or delete the row deliberately.
 
@@ -507,8 +524,12 @@ re-import a new certificate or delete the row deliberately.
 - The signer stores account name, public key, SPKI hash, certificate
   fingerprint, expiry, timestamps, status, and source. No private keys.
 - Logs contain no private keys, request bodies, or raw IP addresses.
-- Account and certificate metadata is retained until 30 days after expiry;
-  revocation records persist while the server uses the denylist.
+- Account and certificate metadata is retained until 30 days after expiry.
+  The signer deletes portal accounts and certificate records past that point
+  (hourly, while it is serving requests), which frees the name; abandoned
+  registrations are deleted after an hour. Revoked accounts and
+  administrator-imported accounts are kept: a revoked name must stay taken,
+  and revocation records persist while the server uses the denylist.
 
 ## Tests
 

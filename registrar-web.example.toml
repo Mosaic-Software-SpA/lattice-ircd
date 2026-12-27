@@ -14,6 +14,9 @@ bind = "127.0.0.1:8080"
 signer_socket = "/var/run/lattice-registrar/signer.sock"
 
 # Rate-limit counters only; accounts live in the signer database.
+# The packaged systemd unit only allows /var/lib/lattice-registrar; use
+# "/var/lib/lattice-registrar/web.db" there (and /run/lattice-registrar for
+# the socket above).
 database = "/var/db/lattice-registrar/web.db"
 
 # Built UI: copy crates/registrar-ui/web/* and crates/registrar-ui/pkg/ here.

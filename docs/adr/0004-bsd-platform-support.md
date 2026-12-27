@@ -107,7 +107,10 @@ regressions before the disposable VM is discarded.
 ## Consequences
 
 - The checked-in source needs no `cfg(target_os)` portability branches; the
-  same workspace builds on both BSDs.
+  same workspace builds on both BSDs. *(Amended for 0.2.0: TCP keepalive
+  tuning in `crates/ircd/src/runtime.rs` is gated with
+  `cfg(target_os = "openbsd")`, because OpenBSD has no per-socket keepalive
+  interval or retry count. That is the only platform branch.)*
 - OpenBSD users must be told about the packaged Rust gap, the optional
   source-built 1.100.0 path, and the OpenSSL shim. Both are documented in
   README, CONTRIBUTING, packaging/README, and the CI job.
