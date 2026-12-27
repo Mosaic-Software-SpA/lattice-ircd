@@ -4,11 +4,11 @@ use std::str;
 
 use crate::auth;
 use crate::casemap;
-use crate::limit;
 use crate::mask;
 use crate::message::{Command, Message};
 use crate::numeric::*;
 use crate::proto;
+use crate::rules;
 use crate::state::{
     CloseReason, ConnectionPhase, ConnectionState, NickHistoryEntry, ServerState, UnavailableKind,
     User, UserModes,
@@ -90,7 +90,12 @@ impl ServerState {
         if !matches!(command.as_str(), "PONG" | "QUIT") && self.flooded(conn, &command, now) {
             return;
         }
-        if self.prefix_mismatch(conn, &message) {
+        let own_nick = self
+            .connections
+            .get(&conn)
+            .and_then(|connection| connection.pending_nick.as_deref())
+            .or_else(|| self.user_for_conn(conn).map(|user| user.nick.as_str()));
+        if rules::prefix_mismatch(message.prefix.as_deref(), own_nick) {
             return;
         }
 
@@ -184,38 +189,21 @@ impl ServerState {
         if !enabled {
             return false;
         }
-        let is_oper = self
-            .user_for_conn(conn)
-            .is_some_and(|user| user.modes.oper || user.modes.local_oper);
+        let is_oper = self.is_oper(conn);
         if self.config.flood.exempt_operators && is_oper {
             return false;
         }
-        let cost = match command {
-            "WHO" | "LIST" | "NAMES" => 2.0,
-            _ => 1.0,
-        };
+        let cost = rules::flood_cost(command);
         self.connections
             .get_mut(&conn)
             .is_none_or(|connection| !connection.flood.try_consume(now, cost))
-    }
-
-    fn prefix_mismatch(&self, conn: u64, message: &Message) -> bool {
-        let Some(prefix) = &message.prefix else {
-            return false;
-        };
-        let nick = self
-            .connections
-            .get(&conn)
-            .and_then(|connection| connection.pending_nick.as_deref())
-            .or_else(|| self.user_for_conn(conn).map(|user| user.nick.as_str()));
-        nick.is_none_or(|nick| !casemap::eq(prefix, nick.as_bytes()))
     }
 
     /// Whether a connection belongs to an operator.
     #[must_use]
     pub fn is_oper(&self, conn: u64) -> bool {
         self.user_for_conn(conn)
-            .is_some_and(|user| user.modes.oper || user.modes.local_oper)
+            .is_some_and(|user| user.modes.is_operator())
     }
 
     fn handle_pass(&mut self, conn: u64, message: &Message) {
@@ -316,30 +304,22 @@ impl ServerState {
         let Some(username_bytes) = message.param(0) else {
             return;
         };
-        if proto::validate_username(username_bytes).is_err() {
+        let Some(request) = rules::parse_user_request(
+            username_bytes,
+            message.param(1),
+            message.param(3).unwrap_or_default(),
+        ) else {
             self.numeric(conn, ERR_NEEDMOREPARAMS, vec![b"USER".to_vec()]);
             return;
-        }
-        let username = String::from_utf8_lossy(username_bytes).into_owned();
-        let realname_bytes = message.param(3).unwrap_or_default();
-        if realname_bytes.len() > limit::MAX_REALNAME_LENGTH {
-            self.numeric(conn, ERR_NEEDMOREPARAMS, vec![b"USER".to_vec()]);
-            return;
-        }
-        let realname = String::from_utf8_lossy(realname_bytes).into_owned();
-        let mode_bits = message
-            .param(1)
-            .and_then(|bytes| str::from_utf8(bytes).ok())
-            .and_then(|text| text.parse::<u32>().ok())
-            .unwrap_or(0);
+        };
 
         if let Some(connection) = self.connections.get_mut(&conn) {
             let tls = connection.tls;
-            connection.pending_username = Some(username);
-            connection.pending_realname = Some(realname);
+            connection.pending_username = Some(request.username);
+            connection.pending_realname = Some(request.realname);
             connection.pending_modes = UserModes {
-                invisible: mode_bits & 8 != 0,
-                wallops: mode_bits & 4 != 0,
+                invisible: request.invisible,
+                wallops: request.wallops,
                 tls,
                 ..UserModes::default()
             };
@@ -643,25 +623,14 @@ impl ServerState {
         let is_channel = self
             .channels
             .contains_key(&casemap::fold_str(&String::from_utf8_lossy(target)));
-        let is_mask = !is_channel
-            && target
-                .first()
-                .is_some_and(|byte| matches!(byte, b'$' | b'#'))
-            && target.iter().any(|byte| matches!(byte, b'*' | b'?'));
+        let is_mask = !is_channel && rules::is_broadcast_mask(target);
         if is_mask {
             if !self.is_oper(conn) {
                 self.error(conn, is_notice, ERR_NOPRIVILEGES, Vec::new());
                 return;
             }
-            let Some(last_dot) = target.iter().rposition(|byte| *byte == b'.') else {
-                self.error(conn, is_notice, ERR_NOTOPLEVEL, vec![target.to_vec()]);
-                return;
-            };
-            if target[last_dot + 1..]
-                .iter()
-                .any(|byte| matches!(byte, b'*' | b'?'))
-            {
-                self.error(conn, is_notice, ERR_WILDTOPLEVEL, vec![target.to_vec()]);
+            if let Some(code) = rules::broadcast_mask_refusal(target) {
+                self.error(conn, is_notice, code, vec![target.to_vec()]);
                 return;
             }
             let pattern = &target[1..];
@@ -702,33 +671,18 @@ impl ServerState {
                 self.error(conn, is_notice, ERR_NOSUCHCHANNEL, vec![target.to_vec()]);
                 return;
             };
-            let membership = channel.members.get(&sender_id).copied();
-            let sender = self.users.get(&sender_id).cloned();
-            let refusal = if membership.is_none() && channel.modes.hides_channel() {
-                ERR_NOSUCHCHANNEL
-            } else {
-                ERR_CANNOTSENDTOCHAN
-            };
-            if let Some(sender) = &sender {
-                if channel.modes.no_external && membership.is_none() {
-                    self.error(conn, is_notice, refusal, vec![target.to_vec()]);
-                    return;
-                }
-                if channel.modes.moderated && !membership.is_some_and(|member| member.may_speak()) {
-                    self.error(conn, is_notice, refusal, vec![target.to_vec()]);
-                    return;
-                }
-                if self.is_banned(channel, sender)
-                    && !membership.is_some_and(|member| member.may_speak())
-                {
-                    self.error(conn, is_notice, refusal, vec![target.to_vec()]);
-                    return;
-                }
+            let refusal = self
+                .users
+                .get(&sender_id)
+                .and_then(|sender| rules::speech_refusal(channel, sender));
+            if let Some(code) = refusal {
+                self.error(conn, is_notice, code, vec![target.to_vec()]);
+                return;
             }
             let displayed = channel.name.clone();
             let anonymous = channel.modes.anonymous;
             let prefix = if anonymous {
-                b"anonymous!anonymous@anonymous.".to_vec()
+                crate::state::ANONYMOUS_PREFIX.to_vec()
             } else {
                 source.to_vec()
             };
@@ -768,12 +722,7 @@ impl ServerState {
             return;
         }
 
-        if target.contains(&b'@') {
-            let Some(at) = target.iter().rposition(|byte| *byte == b'@') else {
-                return;
-            };
-            let user_part = &target[..at];
-            let server_part = &target[at + 1..];
+        if let Some((nick_bytes, server_part)) = rules::split_server_target(target) {
             if !casemap::eq(server_part, self.config.server.name.as_bytes()) {
                 self.error(
                     conn,
@@ -783,10 +732,6 @@ impl ServerState {
                 );
                 return;
             }
-            let nick_bytes = user_part
-                .split(|byte| *byte == b'%')
-                .next()
-                .unwrap_or(user_part);
             let Some(recipient) = self.find_user(&String::from_utf8_lossy(nick_bytes)) else {
                 self.error(conn, is_notice, ERR_NOSUCHNICK, vec![target.to_vec()]);
                 return;
