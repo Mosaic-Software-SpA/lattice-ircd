@@ -263,6 +263,11 @@ This verifies the certificate against the CA with OpenSSL, stores only its
 public key and metadata, and does **not** copy the private key. Keep the
 private key with the administrator.
 
+A revoked account, in any upper/lower-case spelling, cannot be imported. To
+make one active again deliberately, set `allow_revoked_import = true` in
+`signer.toml`, import a newly issued certificate, and set it back to `false`.
+Certificates that were revoked stay in the revocation file.
+
 ### 7. Firewall and service checks
 
 ```sh
@@ -442,10 +447,12 @@ lattice-client import \
 lattice-client run
 ```
 
-`import` verifies that the certificate names the account and contains the
-key's public key, then installs the directory `0700`, the key `0600`, and the
+`import` verifies that the certificate names the account, contains the key's
+public key and is signed by the given CA, then installs the directory `0700`, the key `0600`, and the
 certificate/CA `0644`. It refuses to overwrite existing files without
-`--force`.
+`--force`. A forced import resets the other client settings but keeps
+`local_password`; when the existing file cannot be read it stops instead of
+dropping the password.
 
 `run` listens on `127.0.0.1:6667`, refuses a non-loopback listener, opens a
 fresh TLS 1.3 `X25519MLKEM768` mutual-TLS connection per local client, and

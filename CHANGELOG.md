@@ -126,6 +126,12 @@ All notable changes to this project are documented here. The format follows
   resolving a tool from `PATH`.
 - The workspace is now 0.2.0; path-dependency versions are synchronized.
 
+- Channel names must be valid UTF-8 (403 otherwise). Names that differed only in
+  undecodable bytes used to be the same channel.
+- `lattice-signer import-account` refuses a revoked account unless the new
+  `allow_revoked_import` setting is on; it used to make it active again.
+- `lattice-client import` refuses a certificate that the given CA did not sign,
+  and `--force` keeps the existing `local_password`.
 - `ircd-cert`: a validity of zero days, a CA name longer than 64 characters or
   containing `+`, a `DNS:` name with a colon and an `IP:` value that is not an
   address are refused.
