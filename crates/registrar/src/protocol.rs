@@ -147,7 +147,7 @@ pub fn parse_signature(value: &str) -> Result<Vec<u8>> {
 ///
 /// Returns an error for any other shape.
 pub fn validate_nonce(nonce: &str) -> Result<()> {
-    if nonce.len() != 64 || !nonce.chars().all(|c| c.is_ascii_hexdigit()) {
+    if nonce.len() != 64 || !nonce.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')) {
         bail!("challenge nonce is invalid");
     }
     Ok(())
@@ -320,8 +320,9 @@ pub enum SignerRequest {
         /// Possession signature, hexadecimal.
         signature: String,
     },
-    /// Liveness check.
-    Health,
+    /// Liveness check. Written with braces because serde ignores unknown
+    /// fields on a unit variant despite `deny_unknown_fields`.
+    Health {},
 }
 
 impl SignerRequest {
@@ -362,8 +363,9 @@ pub enum SignerResponse {
         /// Issued certificate.
         certificate: IssuedCertificate,
     },
-    /// Liveness response.
-    Healthy,
+    /// Liveness response; braces for the same reason as
+    /// [`SignerRequest::Health`].
+    Healthy {},
     /// Error response.
     Error {
         /// Error category.
@@ -482,5 +484,358 @@ mod tests {
     fn a_malformed_signature_length_is_rejected_before_decoding() {
         assert!(parse_signature("00").is_err());
         assert!(parse_signature(&"zz".repeat(SIGNATURE_LEN)).is_err());
+    }
+
+    fn assert_refused<T: std::fmt::Debug>(result: Result<T>, reason: &str, case: &str) {
+        let error = result.expect_err(case);
+        assert!(error.to_string().contains(reason), "{case}: {error}");
+    }
+
+    fn public_pem() -> String {
+        SigningKey::<MlDsa65>::from_seed(&[3_u8; 32].into())
+            .verifying_key()
+            .to_public_key_pem(LineEnding::LF)
+            .unwrap()
+    }
+
+    #[test]
+    fn every_malformed_account_name_is_refused_with_its_reason() {
+        let length = "between 1 and 64";
+        let grammar = "may only contain ASCII";
+        let start = "must not start with";
+        for (account, reason) in [
+            (String::new(), length),
+            ("a".repeat(65), length),
+            // 33 two-byte characters: the limit counts bytes.
+            ("\u{e9}".repeat(33), length),
+            // Cyrillic look-alike of `alice`.
+            ("\u{430}lice".to_owned(), grammar),
+            (".alice".to_owned(), start),
+            ("-alice".to_owned(), start),
+            ("..".to_owned(), start),
+        ] {
+            assert_refused(validate_account(&account), reason, &account);
+        }
+        for account in ["a", "_a", "a.-_Z9", &"a".repeat(64)] {
+            assert!(validate_account(account).is_ok(), "{account}");
+        }
+    }
+
+    #[test]
+    fn only_the_documented_characters_are_accepted_in_an_account_name() {
+        for byte in 0_u8..=255 {
+            let character = char::from(byte);
+            let accepted =
+                character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_');
+            let result = validate_account(&format!("a{character}b"));
+            assert_eq!(result.is_ok(), accepted, "{character:?}");
+        }
+    }
+
+    #[test]
+    fn every_reserved_name_is_matched_in_any_case_but_near_misses_are_not() {
+        for name in RESERVED_ACCOUNTS {
+            assert!(is_reserved(name));
+            assert!(is_reserved(&name.to_ascii_uppercase()));
+            assert!(!is_reserved(&format!("{name}1")));
+        }
+        assert!(!is_reserved(""));
+        assert!(!is_reserved(" admin"));
+    }
+
+    #[test]
+    fn a_public_key_that_is_not_one_ml_dsa_65_spki_pem_is_refused() {
+        let size = "invalid size";
+        let kind = "not an ML-DSA-65 SubjectPublicKeyInfo";
+        let valid = public_pem();
+        let weaker = SigningKey::<ml_dsa::MlDsa44>::from_seed(&[3_u8; 32].into())
+            .verifying_key()
+            .to_public_key_pem(LineEnding::LF)
+            .unwrap();
+        let other = SigningKey::<ml_dsa::MlDsa87>::from_seed(&[3_u8; 32].into())
+            .verifying_key()
+            .to_public_key_pem(LineEnding::LF)
+            .unwrap();
+        let ed25519 = "-----BEGIN PUBLIC KEY-----\n\
+             MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=\n\
+             -----END PUBLIC KEY-----\n";
+        let mut truncated: Vec<&str> = valid.lines().collect();
+        truncated.remove(3);
+        for (case, pem, reason) in [
+            ("empty", String::new(), size),
+            ("one byte too large", "a".repeat(MAX_SPKI_PEM + 1), size),
+            ("garbage of maximum size", "a".repeat(MAX_SPKI_PEM), kind),
+            (
+                "another label",
+                valid.replace("PUBLIC KEY", "PRIVATE KEY"),
+                kind,
+            ),
+            (
+                "no footer",
+                valid.replace("-----END PUBLIC KEY-----", ""),
+                kind,
+            ),
+            ("a missing line", truncated.join("\n"), kind),
+            ("not base64", valid.replacen("MII", "M!I", 1), kind),
+            ("an embedded NUL", valid.replacen("MII", "M\0I", 1), kind),
+            ("non-ASCII", valid.replacen("MII", "M\u{e9}", 1), kind),
+            ("two keys", format!("{valid}{valid}"), kind),
+            ("ML-DSA-44", weaker, kind),
+            ("ML-DSA-87", other, kind),
+            ("Ed25519", ed25519.to_owned(), kind),
+        ] {
+            assert_refused(parse_spki_pem(&pem), reason, case);
+        }
+        assert!(parse_spki_pem(&valid).is_ok());
+    }
+
+    #[test]
+    fn a_stored_key_of_any_other_length_is_refused() {
+        for length in [0, 1, 1312, 1951, 1953, 2592] {
+            let error = verifying_key(&vec![0_u8; length]).err().unwrap();
+            assert!(error.to_string().contains("wrong length"), "{length}");
+        }
+        assert!(verifying_key(&[0_u8; 1952]).is_ok());
+    }
+
+    #[test]
+    fn every_malformed_signature_text_is_refused_with_its_reason() {
+        let length = "wrong length";
+        let hexadecimal = "not hexadecimal";
+        for (case, value, reason) in [
+            ("empty", String::new(), length),
+            ("one digit short", "0".repeat(SIGNATURE_HEX_LEN - 1), length),
+            ("one digit long", "0".repeat(SIGNATURE_HEX_LEN + 1), length),
+            ("non-hex", "g".repeat(SIGNATURE_HEX_LEN), hexadecimal),
+            (
+                "a trailing newline",
+                format!("{}\n", "0".repeat(SIGNATURE_HEX_LEN - 1)),
+                hexadecimal,
+            ),
+            (
+                "an embedded NUL",
+                format!("\0{}", "0".repeat(SIGNATURE_HEX_LEN - 1)),
+                hexadecimal,
+            ),
+            ("non-ASCII", "\u{e9}".repeat(SIGNATURE_LEN), hexadecimal),
+            (
+                "impossible hint encoding",
+                "f".repeat(SIGNATURE_HEX_LEN),
+                "encoding is invalid",
+            ),
+        ] {
+            assert_refused(parse_signature(&value), reason, case);
+        }
+        let key = SigningKey::<MlDsa65>::from_seed(&[4_u8; 32].into());
+        let valid = hex::encode(sign_with_key(&key, b"message").unwrap());
+        assert!(parse_signature(&valid).is_ok());
+        assert!(parse_signature(&valid.to_ascii_uppercase()).is_ok());
+    }
+
+    #[test]
+    fn a_nonce_that_is_not_64_lowercase_hexadecimal_digits_is_refused() {
+        for nonce in [
+            String::new(),
+            "a".repeat(63),
+            "a".repeat(65),
+            "A".repeat(64),
+            "g".repeat(64),
+            "\u{e9}".repeat(32),
+            format!("{}\n", "a".repeat(63)),
+            format!("{}\0", "a".repeat(63)),
+            format!(" {}", "a".repeat(63)),
+        ] {
+            assert_refused(validate_nonce(&nonce), "nonce is invalid", &nonce);
+        }
+        assert!(validate_nonce(&"0123456789abcdef".repeat(4)).is_ok());
+    }
+
+    #[test]
+    fn a_proof_of_work_solution_outside_its_grammar_is_refused() {
+        for (solution, reason) in [
+            (String::new(), "invalid length"),
+            ("0".repeat(33), "invalid length"),
+            ("g".to_owned(), "not hexadecimal"),
+            ("\u{e9}".to_owned(), "not hexadecimal"),
+            ("0\r\n".to_owned(), "not hexadecimal"),
+            ("\0".to_owned(), "not hexadecimal"),
+        ] {
+            assert_refused(validate_pow_solution(&solution), reason, &solution);
+        }
+        assert!(validate_pow_solution("0").is_ok());
+        assert!(validate_pow_solution(&"fF".repeat(16)).is_ok());
+    }
+
+    #[test]
+    fn a_possession_proof_with_a_wrong_key_message_or_signature_is_refused() {
+        let key = SigningKey::<MlDsa65>::from_seed(&[4_u8; 32].into());
+        let public = key.verifying_key().encode().to_vec();
+        let other = SigningKey::<MlDsa65>::from_seed(&[5_u8; 32].into())
+            .verifying_key()
+            .encode()
+            .to_vec();
+        let signature = sign_with_key(&key, b"message").unwrap();
+        let mut flipped = signature.clone();
+        flipped[0] ^= 1;
+        let mut long = signature.clone();
+        long.push(0);
+        let failed = "verification failed";
+        let encoding = "encoding is invalid";
+        for (case, public, message, signature, reason) in [
+            (
+                "another key",
+                &other[..],
+                &b"message"[..],
+                &signature[..],
+                failed,
+            ),
+            (
+                "a short key",
+                &public[1..],
+                b"message",
+                &signature,
+                "wrong length",
+            ),
+            ("no key", &[], b"message", &signature, "wrong length"),
+            ("another message", &public, b"massage", &signature, failed),
+            ("an empty message", &public, b"", &signature, failed),
+            ("a flipped bit", &public, b"message", &flipped, failed),
+            ("no signature", &public, b"message", &[], encoding),
+            (
+                "a short signature",
+                &public,
+                b"message",
+                &signature[1..],
+                encoding,
+            ),
+            ("a long signature", &public, b"message", &long, encoding),
+        ] {
+            assert_refused(verify_possession(public, message, signature), reason, case);
+        }
+        verify_possession(&public, b"message", &signature).unwrap();
+    }
+
+    fn assert_json_refused<T: serde::de::DeserializeOwned + std::fmt::Debug>(
+        cases: &[(&str, &str)],
+    ) {
+        for (text, reason) in cases {
+            let error = serde_json::from_str::<T>(text).expect_err(text);
+            assert!(error.to_string().contains(reason), "{text}: {error}");
+        }
+    }
+
+    #[test]
+    fn public_payloads_with_missing_unknown_repeated_or_mistyped_fields_are_refused() {
+        assert_json_refused::<ChallengeRequest>(&[
+            ("", "EOF"),
+            ("{", "EOF"),
+            ("null", "invalid type"),
+            ("{}", "missing field `account`"),
+            (r#"{"account":1}"#, "invalid type"),
+            (r#"{"account":null}"#, "invalid type"),
+            (r#"{"account":"a","x":1}"#, "unknown field `x`"),
+            (r#"{"account":"a","account":"b"}"#, "duplicate field"),
+            (r#"{"account":"a"} {}"#, "trailing characters"),
+            (r#"{"account":"\ud800"}"#, "hex escape"),
+        ]);
+        assert!(serde_json::from_str::<ChallengeRequest>(r#"{"account":"a"}"#).is_ok());
+
+        assert_json_refused::<WebRenewRequest>(&[
+            (
+                r#"{"account":"a","nonce":"n"}"#,
+                "missing field `signature`",
+            ),
+            (
+                r#"{"account":"a","nonce":"n","signature":"s","purpose":"renew"}"#,
+                "unknown field `purpose`",
+            ),
+            (
+                r#"{"account":"a","nonce":["n"],"signature":"s"}"#,
+                "invalid type",
+            ),
+        ]);
+
+        let valid = serde_json::json!({
+            "account": "a", "spki_pem": "p", "signature": "s", "nonce": "n",
+            "pow_solution": "0", "accepted_terms": true, "terms_version": "1",
+        });
+        assert!(serde_json::from_value::<WebRegisterRequest>(valid.clone()).is_ok());
+        for field in valid.as_object().unwrap().keys() {
+            let mut missing = valid.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            let error = serde_json::from_value::<WebRegisterRequest>(missing).unwrap_err();
+            assert!(error.to_string().contains("missing field"), "{field}");
+            let mut mistyped = valid.clone();
+            mistyped[field] = serde_json::json!(1);
+            let error = serde_json::from_value::<WebRegisterRequest>(mistyped).unwrap_err();
+            assert!(error.to_string().contains("invalid type"), "{field}");
+        }
+        let mut unknown = valid;
+        unknown["days"] = serde_json::json!(3650);
+        let error = serde_json::from_value::<WebRegisterRequest>(unknown).unwrap_err();
+        assert!(error.to_string().contains("unknown field `days`"));
+    }
+
+    #[test]
+    fn signer_requests_outside_the_protocol_are_refused() {
+        assert_json_refused::<SignerRequest>(&[
+            ("{}", "missing field `op`"),
+            (r#"{"op":"revoke","account":"a"}"#, "unknown variant"),
+            (r#"{"op":"Health"}"#, "unknown variant"),
+            (r#"{"op":"health","x":1}"#, "unknown field `x`"),
+            (
+                r#"{"op":"challenge","account":"a"}"#,
+                "missing field `purpose`",
+            ),
+            (
+                r#"{"op":"challenge","account":"a","purpose":"revoke"}"#,
+                "unknown variant",
+            ),
+            (
+                r#"{"op":"renew","account":"a","nonce":"n","signature":"s","days":1}"#,
+                "unknown field `days`",
+            ),
+            (r#"{"op":"register","account":"a"}"#, "missing field"),
+        ]);
+        assert!(serde_json::from_str::<SignerRequest>(r#"{"op":"health"}"#).is_ok());
+        assert_eq!(
+            serde_json::to_string(&SignerRequest::Health {}).unwrap(),
+            r#"{"op":"health"}"#
+        );
+    }
+
+    #[test]
+    fn signer_responses_outside_the_protocol_are_refused() {
+        assert_json_refused::<SignerResponse>(&[
+            ("{}", "missing field `status`"),
+            (r#"{"status":"ok"}"#, "unknown variant"),
+            (r#"{"status":"healthy","x":1}"#, "unknown field `x`"),
+            (r#"{"status":"issued"}"#, "missing field `certificate`"),
+            (
+                r#"{"status":"error","code":"fatal","message":"m"}"#,
+                "unknown variant",
+            ),
+            (
+                r#"{"status":"challenge","challenge":{"nonce":"n","difficulty":256,"expires_at":1}}"#,
+                "invalid value",
+            ),
+            (
+                r#"{"status":"challenge","challenge":{"nonce":"n","difficulty":-1,"expires_at":1}}"#,
+                "invalid value",
+            ),
+            (
+                r#"{"status":"challenge","challenge":{"nonce":"n","difficulty":1,"expires_at":9223372036854775808}}"#,
+                "invalid value",
+            ),
+            (
+                r#"{"status":"challenge","challenge":{"nonce":"n","difficulty":1,"expires_at":1.5}}"#,
+                "invalid type",
+            ),
+        ]);
+        assert_eq!(
+            serde_json::to_string(&SignerResponse::Healthy {}).unwrap(),
+            r#"{"status":"healthy"}"#
+        );
+        assert!(serde_json::from_str::<SignerResponse>(r#"{"status":"healthy"}"#).is_ok());
     }
 }
