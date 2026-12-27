@@ -12,6 +12,8 @@ pub mod cert;
 pub mod config;
 pub mod import;
 pub mod renew;
+#[cfg(test)]
+mod test_support;
 
 pub use bridge::run;
 pub use config::{ClientConfig, default_config_path};

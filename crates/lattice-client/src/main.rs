@@ -148,3 +148,36 @@ async fn main() -> Result<()> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use clap::error::ErrorKind;
+
+    use super::*;
+
+    #[test]
+    fn malformed_command_lines_are_refused() {
+        for (arguments, kind) in [
+            (&[][..], ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand),
+            (&["connect"], ErrorKind::InvalidSubcommand),
+            (
+                &["import", "--account", "alice"],
+                ErrorKind::MissingRequiredArgument,
+            ),
+            (&["run", "--listen"], ErrorKind::InvalidValue),
+            (&["run", "--plaintext"], ErrorKind::UnknownArgument),
+            (
+                &["status", "--config", "a", "--config", "b"],
+                ErrorKind::ArgumentConflict,
+            ),
+            (&["renew", "--force=yes"], ErrorKind::TooManyValues),
+        ] {
+            let line = std::iter::once(&"lattice-client").chain(arguments);
+            let error = Cli::try_parse_from(line).unwrap_err();
+            assert_eq!(error.kind(), kind, "{arguments:?}");
+        }
+        Cli::try_parse_from(["lattice-client", "renew", "--force", "--config", "a"]).unwrap();
+    }
+}
