@@ -17,6 +17,7 @@ use crate::limit;
 use crate::message::{Command, Message};
 use crate::numeric;
 use crate::proto::ChannelKind;
+use crate::rules::{self, Overdue};
 
 /// Identifier for one accepted connection.
 pub type ConnId = u64;
@@ -227,6 +228,12 @@ pub struct UserModes {
 }
 
 impl UserModes {
+    /// Whether the user is a global or local operator.
+    #[must_use]
+    pub fn is_operator(&self) -> bool {
+        self.oper || self.local_oper
+    }
+
     /// Render the mode letters in RPL_UMODEIS order.
     #[must_use]
     pub fn as_str(&self) -> String {
@@ -297,12 +304,9 @@ impl User {
     /// User modes including the away flag derived from the away message.
     #[must_use]
     pub fn mode_string(&self) -> String {
-        let mut modes = self.modes.as_str();
+        let mut modes = format!("+{}", self.modes.as_str());
         if self.away.is_some() {
             modes.push('a');
-        }
-        if modes.is_empty() {
-            modes.push('+');
         }
         modes
     }
@@ -703,7 +707,7 @@ impl ServerState {
         if self.connections.contains_key(&conn) {
             return Err(AdmissionRefusal::DuplicateConnection);
         }
-        if self.is_access_denied(peer_host) {
+        if rules::access_denied(&self.config.access, peer_host) {
             self.raw_error(conn, "You are banned from this server");
             return Err(AdmissionRefusal::AccessDenied);
         }
@@ -747,26 +751,6 @@ impl ServerState {
             },
         );
         Ok(())
-    }
-
-    fn is_access_denied(&self, host: &str) -> bool {
-        let denied = self
-            .config
-            .access
-            .deny
-            .iter()
-            .any(|pattern| crate::mask::matches(pattern.as_bytes(), host.as_bytes()));
-        if denied {
-            return true;
-        }
-        // An empty list admits nobody. Validation refuses it at load time;
-        // this keeps the check fail-closed if it is ever reached.
-        !self
-            .config
-            .access
-            .allow
-            .iter()
-            .any(|pattern| crate::mask::matches(pattern.as_bytes(), host.as_bytes()))
     }
 
     /// Queue a raw line for a connection.
@@ -1100,43 +1084,8 @@ impl ServerState {
     /// Drop expired name reservations and stale OPER failure records.
     fn prune_expired(&mut self, now: u64) {
         self.unavailable.retain(|_, entry| entry.until > now);
-        self.oper_attempts.retain(|_, attempts| {
-            attempts.blocked_until > now
-                || now.saturating_sub(attempts.last_failure) < limit::OPER_FAILURE_RETENTION_S
-        });
-    }
-
-    /// Whether a user is banned from a channel (and not excepted).
-    #[must_use]
-    pub fn is_banned(&self, channel: &Channel, user: &User) -> bool {
-        let mask = user.prefix();
-        let banned = channel
-            .bans
-            .iter()
-            .any(|entry| crate::mask::matches_folded(entry.mask.as_bytes(), mask.as_bytes()));
-        if !banned {
-            return false;
-        }
-        !channel
-            .excepts
-            .iter()
-            .any(|entry| crate::mask::matches_folded(entry.mask.as_bytes(), mask.as_bytes()))
-    }
-
-    /// Whether a user matches a channel's invite masks.
-    #[must_use]
-    pub fn matches_invite_mask(&self, channel: &Channel, user: &User) -> bool {
-        let mask = user.prefix();
-        channel
-            .invite_masks
-            .iter()
-            .any(|entry| crate::mask::matches_folded(entry.mask.as_bytes(), mask.as_bytes()))
-    }
-
-    /// Channel membership, if any.
-    #[must_use]
-    pub fn membership(&self, channel: &Channel, user: UserId) -> Option<Membership> {
-        channel.members.get(&user).copied()
+        self.oper_attempts
+            .retain(|_, attempts| rules::keep_oper_attempts(attempts, now));
     }
 
     /// Number of unregistered connections.
@@ -1162,7 +1111,7 @@ impl ServerState {
     pub fn oper_count(&self) -> usize {
         self.users
             .values()
-            .filter(|user| user.modes.oper || user.modes.local_oper)
+            .filter(|user| user.modes.is_operator())
             .count()
     }
 
@@ -1179,9 +1128,6 @@ impl ServerState {
     /// periodic tick and flushes the outbox afterwards.
     pub fn sweep_connections(&mut self, now: u64) {
         self.prune_expired(now);
-        let registration_timeout = self.config.limits.registration_timeout_s;
-        let ping_interval = self.config.limits.ping_interval_s;
-        let ping_timeout = self.config.limits.ping_timeout_s;
         let server = self.config.server.name.clone();
         let connections: Vec<ConnId> = self.connections.keys().copied().collect();
 
@@ -1189,35 +1135,27 @@ impl ServerState {
             let Some(connection) = self.connections.get(&conn) else {
                 continue;
             };
-            if connection.close_requested {
-                continue;
-            }
-            match connection.phase {
-                ConnectionPhase::Unregistered => {
-                    if now.saturating_sub(connection.connected_at) >= registration_timeout {
-                        self.raw_line(conn, b"ERROR :Registration timeout".to_vec());
-                        self.request_close(conn, CloseReason::RegistrationTimeout);
+            match rules::overdue(connection, &self.config.limits, now) {
+                Some(Overdue::Registration) => {
+                    self.raw_line(conn, b"ERROR :Registration timeout".to_vec());
+                    self.request_close(conn, CloseReason::RegistrationTimeout);
+                }
+                Some(Overdue::Pong) => {
+                    self.raw_line(conn, b"ERROR :Ping timeout".to_vec());
+                    self.request_close(conn, CloseReason::PingTimeout);
+                }
+                Some(Overdue::Ping) => {
+                    let ping = Message::with_prefix(
+                        server.clone().into_bytes(),
+                        Command::Named("PING".to_owned()),
+                        vec![server.clone().into_bytes()],
+                    );
+                    self.send_to_conn(conn, &ping);
+                    if let Some(connection) = self.connections.get_mut(&conn) {
+                        connection.ping_sent_at = Some(now);
                     }
                 }
-                ConnectionPhase::Registered => {
-                    if let Some(sent_at) = connection.ping_sent_at {
-                        if now.saturating_sub(sent_at) >= ping_timeout {
-                            self.raw_line(conn, b"ERROR :Ping timeout".to_vec());
-                            self.request_close(conn, CloseReason::PingTimeout);
-                        }
-                    } else if now.saturating_sub(connection.last_activity) >= ping_interval {
-                        let ping = Message::with_prefix(
-                            server.clone().into_bytes(),
-                            Command::Named("PING".to_owned()),
-                            vec![server.clone().into_bytes()],
-                        );
-                        self.send_to_conn(conn, &ping);
-                        if let Some(connection) = self.connections.get_mut(&conn) {
-                            connection.ping_sent_at = Some(now);
-                        }
-                    }
-                }
-                ConnectionPhase::Closing => {}
+                None => {}
             }
         }
     }

@@ -23,5 +23,6 @@ pub mod mask;
 pub mod message;
 pub mod numeric;
 pub mod proto;
+mod rules;
 pub mod server;
 pub mod state;
