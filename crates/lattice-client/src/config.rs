@@ -3,6 +3,7 @@
 //! Configuration is deliberately strict: unknown fields, plaintext registrar
 //! URLs, and non-loopback bridge listeners are rejected at load time.
 
+use std::ffi::OsString;
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -136,16 +137,20 @@ impl ServerAddress {
                 .context("an IPv6 server must include :port")?;
             (host, port)
         } else if let Some((host, port)) = value.rsplit_once(':') {
-            if port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() {
-                (host, port)
-            } else {
-                bail!("server port is not a number");
+            // Without brackets the last group of an IPv6 address would be
+            // taken for the port.
+            if host.contains(':') {
+                bail!("an IPv6 server must look like [address]:port");
             }
+            (host, port)
         } else {
             (value, "6697")
         };
         if host.is_empty() {
             bail!("server host must not be empty");
+        }
+        if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+            bail!("server port is not a number");
         }
         let port: u16 = port.parse().context("server port is not a number")?;
         if port == 0 {
@@ -231,6 +236,7 @@ impl ClientConfig {
             ("certificate", &self.certificate),
             ("private_key", &self.private_key),
             ("ca", &self.ca),
+            ("openssl", &self.openssl),
         ] {
             if value.is_empty() || value.len() > 1024 || value.chars().any(char::is_control) {
                 bail!("{label} path is invalid");
@@ -332,7 +338,33 @@ fn validate_registrar(registrar: &str) -> Result<()> {
     if authority.is_empty() || authority.contains('@') {
         bail!("registrar URL must name a host without embedded credentials");
     }
-    Ok(())
+    // The API path is appended to this value, so a query or fragment would
+    // swallow it.
+    if rest.contains(['?', '#', '\\']) {
+        bail!("registrar URL must not contain a query, a fragment, or a backslash");
+    }
+    let host_end = authority
+        .rfind(']')
+        .map(|end| end + 1)
+        .or_else(|| authority.find(':'))
+        .unwrap_or(authority.len());
+    let (host, port) = authority.split_at(host_end);
+    if host.is_empty() {
+        bail!("registrar URL must name a host without embedded credentials");
+    }
+    if !port.is_empty()
+        && !port.strip_prefix(':').is_some_and(|digits| {
+            digits.chars().all(|c| c.is_ascii_digit())
+                && digits.parse::<u16>().is_ok_and(|port| port != 0)
+        })
+    {
+        bail!("registrar URL port is not a number between 1 and 65535");
+    }
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    crate::bridge::validate_server_name(host)
 }
 
 fn validate_local_password(password: &str) -> Result<()> {
@@ -368,13 +400,31 @@ fn validate_listen(listen: &str) -> Result<()> {
 ///
 /// Returns an error when no home or configuration directory is available.
 pub fn default_config_path() -> Result<PathBuf> {
-    if let Some(path) = std::env::var_os("LATTICE_CLIENT_CONFIG") {
+    config_path_from(
+        std::env::var_os("LATTICE_CLIENT_CONFIG"),
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+        std::env::var_os("APPDATA"),
+    )
+}
+
+/// Choose the configuration path from the given environment values.
+///
+/// An empty or relative base directory is ignored, as the XDG specification
+/// requires: it would place the private key under the current directory.
+fn config_path_from(
+    explicit: Option<OsString>,
+    xdg_config_home: Option<OsString>,
+    home: Option<OsString>,
+    appdata: Option<OsString>,
+) -> Result<PathBuf> {
+    if let Some(path) = explicit {
         return Ok(PathBuf::from(path));
     }
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
+    let absolute = |value: Option<OsString>| value.map(PathBuf::from).filter(|p| p.is_absolute());
+    let base = absolute(xdg_config_home)
+        .or_else(|| absolute(home).map(|home| home.join(".config")))
+        .or_else(|| absolute(appdata))
         .context("cannot determine a configuration directory; set LATTICE_CLIENT_CONFIG")?;
     Ok(base.join("lattice-ircd/client/client.toml"))
 }
@@ -418,23 +468,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use super::*;
-
-    fn valid() -> ClientConfig {
-        ClientConfig {
-            account: "alice".to_owned(),
-            server: "irc.example.com:6697".to_owned(),
-            registrar: "https://register.example.com".to_owned(),
-            listen: DEFAULT_LISTEN.to_owned(),
-            certificate: "alice.pem".to_owned(),
-            private_key: "alice-key.pem".to_owned(),
-            ca: "ca.pem".to_owned(),
-            renew_before_days: DEFAULT_RENEW_BEFORE_DAYS,
-            check_interval_hours: DEFAULT_CHECK_INTERVAL_HOURS,
-            max_connections: DEFAULT_MAX_CONNECTIONS,
-            openssl: default_openssl(),
-            local_password: None,
-        }
-    }
+    use crate::test_support::{assert_refused, valid_config as valid};
 
     #[test]
     fn a_plaintext_registrar_url_is_refused_because_renewal_carries_a_signature() {
@@ -589,5 +623,348 @@ mod tests {
         assert!(ServerAddress::parse("[::1]").is_err());
         assert!(ServerAddress::parse("[::1]:6697").is_ok());
         assert!(ServerAddress::parse("irc.example.com:0").is_err());
+    }
+
+    #[test]
+    fn a_malformed_server_address_is_refused_with_its_reason() {
+        for (server, fragment) in [
+            (String::new(), "between 1 and 255"),
+            (format!("{}:1", "a".repeat(254)), "between 1 and 255"),
+            ("irc example:6697".to_owned(), "whitespace or control"),
+            ("irc\0.example".to_owned(), "whitespace or control"),
+            ("irc.example\r\n".to_owned(), "whitespace or control"),
+            ("irc.example\u{a0}".to_owned(), "whitespace or control"),
+            (":6697".to_owned(), "host must not be empty"),
+            ("[]:6697".to_owned(), "host must not be empty"),
+            ("[::1:6697".to_owned(), "[address]:port"),
+            ("[::1]".to_owned(), "must include :port"),
+            ("[::1]6697".to_owned(), "must include :port"),
+            ("2001:db8::1".to_owned(), "[address]:port"),
+            ("2001:db8::1:6697".to_owned(), "[address]:port"),
+            ("a:1:2".to_owned(), "[address]:port"),
+            ("host:".to_owned(), "port is not a number"),
+            ("host:-1".to_owned(), "port is not a number"),
+            ("host:+1".to_owned(), "port is not a number"),
+            ("[::1]:+1".to_owned(), "port is not a number"),
+            ("[::1]:".to_owned(), "port is not a number"),
+            ("host:１".to_owned(), "port is not a number"),
+            ("host:65536".to_owned(), "port is not a number"),
+            ("host:99999999999".to_owned(), "port is not a number"),
+            ("host:0".to_owned(), "must not be zero"),
+        ] {
+            assert_refused(ServerAddress::parse(&server), fragment);
+            let mut config = valid();
+            config.server = server;
+            assert_refused(config.server_address(), fragment);
+        }
+        let longest = format!("{}:1", "a".repeat(253));
+        assert_eq!(ServerAddress::parse(&longest).unwrap().port, 1);
+        assert_eq!(ServerAddress::parse("a:65535").unwrap().port, 65_535);
+        assert_eq!(
+            ServerAddress::parse("[::1]:1").unwrap().display(),
+            "[::1]:1"
+        );
+    }
+
+    #[test]
+    fn an_account_name_outside_the_safe_grammar_is_refused() {
+        for (account, fragment) in [
+            (String::new(), "between 1 and 64"),
+            ("a".repeat(65), "between 1 and 64"),
+            ("a/b".to_owned(), "may only contain"),
+            ("a\\b".to_owned(), "may only contain"),
+            ("a b".to_owned(), "may only contain"),
+            ("a\0".to_owned(), "may only contain"),
+            ("a\r".to_owned(), "may only contain"),
+            ("a\n".to_owned(), "may only contain"),
+            ("ålice".to_owned(), "may only contain"),
+            ("..".to_owned(), "must not start"),
+            ("-a".to_owned(), "must not start"),
+        ] {
+            assert_refused(validate_account(&account), fragment);
+        }
+        for account in ["a", "a.b-c_1", &"a".repeat(64)] {
+            validate_account(account).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_registrar_url_that_is_not_a_plain_https_base_is_refused() {
+        for (registrar, fragment) in [
+            (String::new(), "must be an HTTPS URL"),
+            ("https://".to_owned(), "must be an HTTPS URL"),
+            (
+                format!("https://a.example/{}", "p".repeat(495)),
+                "must be an HTTPS URL",
+            ),
+            ("https://a b.example".to_owned(), "whitespace or control"),
+            (
+                "https://a.example\r\nX: y".to_owned(),
+                "whitespace or control",
+            ),
+            ("https://a.example\0".to_owned(), "whitespace or control"),
+            ("http://a.example".to_owned(), "must use https://"),
+            ("HTTPS://a.example".to_owned(), "must use https://"),
+            ("ftp://a.example".to_owned(), "must use https://"),
+            ("a.example/register".to_owned(), "must use https://"),
+            ("https:///register".to_owned(), "must name a host"),
+            ("https://u:p@a.example".to_owned(), "must name a host"),
+            ("https://:443".to_owned(), "must name a host"),
+            ("https://a.example?x=".to_owned(), "query"),
+            ("https://a.example/x#y".to_owned(), "fragment"),
+            ("https://a.example\\x".to_owned(), "backslash"),
+            ("https://a.example:".to_owned(), "port is not a number"),
+            ("https://a.example:x".to_owned(), "port is not a number"),
+            ("https://a.example:+1".to_owned(), "port is not a number"),
+            ("https://a.example:0".to_owned(), "port is not a number"),
+            ("https://a.example:65536".to_owned(), "port is not a number"),
+            ("https://[::1]443".to_owned(), "port is not a number"),
+            (
+                "https://-a.example".to_owned(),
+                "not a valid TLS server name",
+            ),
+            (
+                "https://ä.example".to_owned(),
+                "not a valid TLS server name",
+            ),
+            ("https://[::1".to_owned(), "port is not a number"),
+        ] {
+            assert_refused(validate_registrar(&registrar), fragment);
+        }
+        for registrar in [
+            "https://a",
+            "https://a.example/",
+            "https://a.example:8443/register/",
+            "https://127.0.0.1:1",
+            "https://[::1]",
+            "https://[::1]:65535/x",
+            &format!("https://a.example/{}", "p".repeat(494)),
+        ] {
+            validate_registrar(registrar).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_listener_that_is_malformed_or_reachable_from_the_network_is_refused() {
+        for (listen, fragment) in [
+            ("", "numeric IP address"),
+            ("127.0.0.1", "numeric IP address"),
+            ("127.0.0.1:", "numeric IP address"),
+            ("127.0.0.1:65536", "numeric IP address"),
+            ("127.0.0.1:-1", "numeric IP address"),
+            ("::1:6667", "numeric IP address"),
+            ("127.0.0.1:6667\n", "numeric IP address"),
+            ("localhost:6667", "numeric IP address"),
+            ("0.0.0.0:6667", "loopback-only"),
+            ("[::]:6667", "loopback-only"),
+            ("128.0.0.1:6667", "loopback-only"),
+            ("[::ffff:127.0.0.1]:6667", "loopback-only"),
+        ] {
+            assert_refused(validate_listen(listen), fragment);
+            let mut config = valid();
+            config.listen = listen.to_owned();
+            assert_refused(config.listen_address(), fragment);
+        }
+        for listen in ["127.0.0.1:6667", "127.255.255.255:1", "[::1]:6667"] {
+            validate_listen(listen).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_bridge_password_is_refused_for_the_reason_it_is_unusable() {
+        for (password, fragment) in [
+            ("x".repeat(15), "between 16 and 128"),
+            ("x".repeat(129), "between 16 and 128"),
+            ("correct horse battery".to_owned(), "printable ASCII"),
+            (":correct-horse-battery".to_owned(), "printable ASCII"),
+            ("correct-horse\r\nbattery".to_owned(), "printable ASCII"),
+            ("correct-horse\0battery".to_owned(), "printable ASCII"),
+            ("correct-hörse-battery".to_owned(), "printable ASCII"),
+        ] {
+            assert_refused(validate_local_password(&password), fragment);
+        }
+        for length in [16, 128] {
+            validate_local_password(&"x".repeat(length)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_path_field_that_is_empty_overlong_or_holds_control_characters_is_refused() {
+        type Field = fn(&mut ClientConfig) -> &mut String;
+        let fields: [(&str, Field); 4] = [
+            ("certificate", |config| &mut config.certificate),
+            ("private_key", |config| &mut config.private_key),
+            ("ca", |config| &mut config.ca),
+            ("openssl", |config| &mut config.openssl),
+        ];
+        for (label, field) in fields {
+            for value in ["", "a\0b", "a\rb", "a\nb", &"a".repeat(1025)] {
+                let mut config = valid();
+                value.clone_into(field(&mut config));
+                assert_refused(config.validate(), &format!("{label} path is invalid"));
+            }
+            let mut config = valid();
+            *field(&mut config) = "a".repeat(1024);
+            config.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn numeric_limits_are_refused_one_past_each_end_and_at_the_extremes() {
+        for days in [i64::MIN, -1, 0, 30, i64::MAX] {
+            let mut config = valid();
+            config.renew_before_days = days;
+            assert_refused(config.validate(), "renew_before_days");
+        }
+        for hours in [0, 169, u64::MAX] {
+            let mut config = valid();
+            config.check_interval_hours = hours;
+            assert_refused(config.validate(), "check_interval_hours");
+        }
+        for connections in [0, 1025, usize::MAX] {
+            let mut config = valid();
+            config.max_connections = connections;
+            assert_refused(config.validate(), "max_connections");
+        }
+        for (days, hours, connections) in [(1, 1, 1), (29, 168, 1024)] {
+            let mut config = valid();
+            config.renew_before_days = days;
+            config.check_interval_hours = hours;
+            config.max_connections = connections;
+            config.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_configuration_file_with_wrong_content_is_refused_when_loaded() {
+        const VALID: &str = "[client]\naccount = \"alice\"\nserver = \"irc.example.com\"\nregistrar = \"https://register.example.com\"\ncertificate = \"a.pem\"\nprivate_key = \"a-key.pem\"\nca = \"ca.pem\"\n";
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("client.toml");
+        for (contents, fragment) in [
+            (b"\xff\xfe".to_vec(), "valid UTF-8"),
+            (b"not toml".to_vec(), "cannot parse"),
+            (VALID.replace("[client]\n", "").into_bytes(), "cannot parse"),
+            (format!("{VALID}[other]\n").into_bytes(), "unknown field"),
+            (
+                format!("{VALID}allow_plaintext = true\n").into_bytes(),
+                "unknown field `allow_plaintext`",
+            ),
+            (
+                VALID.replace("ca = \"ca.pem\"\n", "").into_bytes(),
+                "missing field `ca`",
+            ),
+            (format!("{VALID}ca = \"b\"\n").into_bytes(), "duplicate key"),
+            (
+                format!("{VALID}max_connections = -1\n").into_bytes(),
+                "max_connections",
+            ),
+            (
+                format!("{VALID}max_connections = \"8\"\n").into_bytes(),
+                "invalid type",
+            ),
+            (
+                format!("{VALID}renew_before_days = 99999999999999999999\n").into_bytes(),
+                "cannot parse",
+            ),
+            (
+                format!("{VALID}renew_before_days = 0\n").into_bytes(),
+                "between 1 and 29",
+            ),
+        ] {
+            fs::write(&path, contents).unwrap();
+            assert_refused(ClientConfig::load(&path), fragment);
+        }
+        assert_refused(ClientConfig::load(directory.path()), "not a regular file");
+        let mut largest = VALID.to_owned();
+        largest.push('#');
+        largest.push_str(&"x".repeat(65_536 - largest.len()));
+        fs::write(&path, &largest).unwrap();
+        ClientConfig::load(&path).unwrap();
+        fs::write(&path, largest + "x").unwrap();
+        assert_refused(ClientConfig::load(&path), "invalid size");
+    }
+
+    #[test]
+    fn an_empty_or_relative_base_directory_never_places_the_credential_under_the_current_one() {
+        let choose =
+            |explicit: Option<&str>, xdg: Option<&str>, home: Option<&str>, app: Option<&str>| {
+                config_path_from(
+                    explicit.map(OsString::from),
+                    xdg.map(OsString::from),
+                    home.map(OsString::from),
+                    app.map(OsString::from),
+                )
+            };
+        for (xdg, home, app) in [
+            (None, None, None),
+            (Some(""), Some(""), Some("")),
+            (Some("relative"), Some("./home"), Some("..")),
+        ] {
+            assert_refused(
+                choose(None, xdg, home, app),
+                "cannot determine a configuration directory",
+            );
+        }
+        for (explicit, xdg, home, app, expected) in [
+            (
+                Some("x/c.toml"),
+                Some("/xdg"),
+                Some("/home/a"),
+                None,
+                "x/c.toml",
+            ),
+            (
+                None,
+                Some("/xdg"),
+                Some("/home/a"),
+                None,
+                "/xdg/lattice-ircd/client/client.toml",
+            ),
+            (
+                None,
+                Some(""),
+                Some("/home/a"),
+                None,
+                "/home/a/.config/lattice-ircd/client/client.toml",
+            ),
+            (
+                None,
+                None,
+                Some(""),
+                Some("/app"),
+                "/app/lattice-ircd/client/client.toml",
+            ),
+        ] {
+            assert_eq!(
+                choose(explicit, xdg, home, app).unwrap(),
+                PathBuf::from(expected)
+            );
+        }
+        // An explicitly empty path is an error later, not a silent default.
+        let empty = choose(Some(""), None, Some("/home/a"), None).unwrap();
+        assert_refused(config_directory(&empty), "must include a directory");
+    }
+
+    #[test]
+    fn a_configuration_cannot_be_written_without_a_private_directory() {
+        assert_refused(
+            write_config(Path::new("client.toml"), &valid()),
+            "must include a directory",
+        );
+        assert_refused(config_directory(Path::new("/")), "must include a directory");
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("file");
+        fs::write(&file, "x").unwrap();
+        assert_refused(write_config(&file.join("client.toml"), &valid()), "file");
+        #[cfg(unix)]
+        {
+            let shared = directory.path().join("shared");
+            fs::create_dir(&shared).unwrap();
+            crate::test_support::set_mode(&shared, 0o755);
+            assert_refused(
+                write_config(&shared.join("client.toml"), &valid()),
+                "accessible by other users",
+            );
+        }
     }
 }

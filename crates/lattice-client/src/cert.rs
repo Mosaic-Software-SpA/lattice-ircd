@@ -157,10 +157,15 @@ fn sign_with_openssl(openssl: &str, key: &Path, message: &[u8]) -> Result<Vec<u8
         bail!("OpenSSL could not sign the renewal challenge");
     }
     let signature = fs::read(&signature_path).context("cannot read the signature")?;
-    if signature.is_empty() || signature.len() > 16_384 {
+    check_signature_length(signature.len())?;
+    Ok(signature)
+}
+
+fn check_signature_length(length: usize) -> Result<()> {
+    if length == 0 || length > 16_384 {
         bail!("OpenSSL returned an unexpected signature length");
     }
-    Ok(signature)
+    Ok(())
 }
 
 /// Inspect a PEM certificate.
@@ -183,9 +188,16 @@ pub fn inspect_certificate(path: &Path) -> Result<CertificateInfo> {
 pub fn inspect_certificate_pem(bytes: &[u8]) -> Result<CertificateInfo> {
     let (_, pem) = x509_parser::pem::parse_x509_pem(bytes)
         .map_err(|error| anyhow::anyhow!("invalid certificate PEM: {error}"))?;
-    let certificate = pem
-        .parse_x509()
+    // The TLS stack loads only `CERTIFICATE` blocks holding exactly one DER
+    // certificate; anything else would be installed and then never work.
+    if pem.label != "CERTIFICATE" {
+        bail!("invalid certificate PEM: unexpected label {:?}", pem.label);
+    }
+    let (trailing, certificate) = x509_parser::parse_x509_certificate(&pem.contents)
         .map_err(|error| anyhow::anyhow!("invalid certificate: {error}"))?;
+    if !trailing.is_empty() {
+        bail!("invalid certificate: trailing data");
+    }
     let algorithm = certificate.public_key().algorithm.algorithm.to_id_string();
     if algorithm != ML_DSA_65_OID {
         bail!("certificate public key is {algorithm}, not ML-DSA-65");
@@ -227,6 +239,16 @@ pub fn certificate_matches(
     account: &str,
     material: &SigningMaterial,
 ) -> Result<()> {
+    certificate_matches_at(info, account, material.public_key(), SystemTime::now())
+}
+
+/// [`certificate_matches`] for a given public key and point in time.
+pub(crate) fn certificate_matches_at(
+    info: &CertificateInfo,
+    account: &str,
+    public_key: &[u8],
+    now: SystemTime,
+) -> Result<()> {
     validate_account(account)?;
     if info.common_name != account {
         bail!(
@@ -234,10 +256,10 @@ pub fn certificate_matches(
             info.common_name
         );
     }
-    if info.public_key != material.public_key() {
+    if info.public_key != public_key {
         bail!("the certificate does not contain the configured private key's public key");
     }
-    if info.not_after <= SystemTime::now() {
+    if info.not_after <= now {
         bail!("the certificate has expired");
     }
     Ok(())
@@ -262,10 +284,20 @@ pub fn fingerprint_pem(pem: &[u8]) -> Result<String> {
 /// Days remaining before expiry, rounded down.
 #[must_use]
 pub fn days_remaining(not_after: SystemTime) -> i64 {
-    match not_after.duration_since(SystemTime::now()) {
+    days_remaining_at(not_after, SystemTime::now())
+}
+
+/// Whole days between `now` and `not_after`; zero once expired.
+pub(crate) fn days_remaining_at(not_after: SystemTime, now: SystemTime) -> i64 {
+    match not_after.duration_since(now) {
         Ok(remaining) => i64::try_from(remaining.as_secs() / 86_400).unwrap_or(i64::MAX),
         Err(_) => 0,
     }
+}
+
+/// Whether a certificate is inside its renewal window at `now`.
+pub(crate) fn renewal_due(not_after: SystemTime, now: SystemTime, window_days: i64) -> bool {
+    days_remaining_at(not_after, now) <= window_days
 }
 
 /// Create a directory that only the current user can access, or confirm that
@@ -485,6 +517,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use super::*;
+    use crate::test_support::*;
 
     #[test]
     fn a_verifying_key_round_trips_through_pem_and_verifies_a_signature() {
@@ -634,14 +667,7 @@ mod tests {
 
     #[test]
     fn an_openssl_expanded_key_can_sign_a_renewal_challenge() {
-        let available = std::process::Command::new("openssl")
-            .args(["list", "-signature-algorithms"])
-            .output()
-            .is_ok_and(|output| {
-                output.status.success()
-                    && String::from_utf8_lossy(&output.stdout).contains("ML-DSA-65")
-            });
-        if !available {
+        if !require_mldsa() {
             return;
         }
         let directory = tempfile::tempdir().unwrap();
@@ -660,5 +686,521 @@ mod tests {
             &signature,
         )
         .unwrap();
+    }
+
+    fn info(name: &str, public_key: Vec<u8>, expires: u64) -> CertificateInfo {
+        CertificateInfo {
+            common_name: name.to_owned(),
+            not_after: UNIX_EPOCH + Duration::from_secs(expires),
+            public_key,
+            der: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_certificate_for_another_account_or_key_or_past_its_expiry_does_not_match() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_000);
+        let good = info("alice", vec![1; 4], 1_001);
+        certificate_matches_at(&good, "alice", &[1; 4], now).unwrap();
+        for (certificate, account, public_key, fragment) in [
+            (&good, "bob", &[1_u8; 4][..], "does not match account bob"),
+            (&good, "Alice", &[1; 4], "does not match account Alice"),
+            (&good, "", &[1; 4], "between 1 and 64"),
+            (&good, "../alice", &[1; 4], "may only contain"),
+            (
+                &good,
+                "alice",
+                &[2; 4],
+                "configured private key's public key",
+            ),
+            (
+                &good,
+                "alice",
+                &[1; 3],
+                "configured private key's public key",
+            ),
+            (&good, "alice", &[], "configured private key's public key"),
+            (
+                &info("alice", vec![1; 4], 1_000),
+                "alice",
+                &[1; 4],
+                "has expired",
+            ),
+            (
+                &info("alice", vec![1; 4], 0),
+                "alice",
+                &[1; 4],
+                "has expired",
+            ),
+        ] {
+            assert_refused(
+                certificate_matches_at(certificate, account, public_key, now),
+                fragment,
+            );
+        }
+        let material = SigningMaterial {
+            backend: Backend::Seed(Box::new(key(1))),
+            public_key: vec![1; 4],
+        };
+        assert_refused(
+            certificate_matches(&good, "alice", &material),
+            "has expired",
+        );
+    }
+
+    #[test]
+    fn remaining_days_round_down_and_never_go_negative() {
+        let now = UNIX_EPOCH + Duration::from_secs(10 * 86_400);
+        for (not_after, days) in [
+            (0, 0),
+            (10 * 86_400, 0),
+            (11 * 86_400 - 1, 0),
+            (11 * 86_400, 1),
+            (20 * 86_400 - 1, 9),
+        ] {
+            let not_after = UNIX_EPOCH + Duration::from_secs(not_after);
+            assert_eq!(days_remaining_at(not_after, now), days);
+        }
+    }
+
+    #[test]
+    fn renewal_is_due_at_the_window_boundary_and_after_expiry_but_not_before() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_000_000);
+        for (seconds_left, due) in [
+            (11 * 86_400, false),
+            (11 * 86_400 - 1, true),
+            (10 * 86_400, true),
+            (0, true),
+        ] {
+            assert_eq!(
+                renewal_due(now + Duration::from_secs(seconds_left), now, 10),
+                due,
+                "{seconds_left}"
+            );
+        }
+        assert!(renewal_due(UNIX_EPOCH, now, 0), "expired is always due");
+    }
+
+    #[test]
+    fn certificate_text_that_is_corrupt_truncated_or_of_another_type_is_refused() {
+        let classical = classical_certificate("alice");
+        let truncated = &classical[..classical.len() / 2];
+        for (pem, fragment) in [
+            (&b""[..], "invalid certificate PEM"),
+            (b"\0\r\n", "invalid certificate PEM"),
+            (b"\xff\xfe", "invalid certificate PEM"),
+            (truncated.as_bytes(), "invalid certificate PEM"),
+            (
+                b"-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n",
+                "invalid certificate PEM",
+            ),
+            (
+                b"-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n",
+                "invalid certificate",
+            ),
+            (
+                b"-----BEGIN CERTIFICATE-----\nMAMCAQE=\n-----END CERTIFICATE-----\n",
+                "invalid certificate",
+            ),
+            (private_key_pem(1).as_bytes(), "unexpected label"),
+            (
+                public_key_pem(&public_key(1)).unwrap().as_bytes(),
+                "unexpected label",
+            ),
+            (classical.as_bytes(), "not ML-DSA-65"),
+        ] {
+            assert_refused(inspect_certificate_pem(pem), fragment);
+            assert_refused(fingerprint_pem(pem), fragment);
+        }
+    }
+
+    #[test]
+    fn a_certificate_the_tls_stack_would_not_load_is_refused() {
+        if !require_mldsa() {
+            return;
+        }
+        let authority = Authority::new("Test CA");
+        let pem = authority.issue("alice", 1);
+        let good = inspect_certificate_pem(pem.as_bytes()).unwrap();
+        assert_eq!(good.common_name, "alice");
+        assert_eq!(good.public_key, public_key(1));
+        assert_eq!(
+            fingerprint_pem(pem.as_bytes()).unwrap(),
+            fingerprint(&good.der)
+        );
+
+        assert_refused(
+            inspect_certificate_pem(pem.replace("CERTIFICATE", "X509 CERTIFICATE").as_bytes()),
+            "unexpected label",
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let mut der = good.der.clone();
+        der.push(0);
+        let long = directory.path().join("long.der");
+        fs::write(&long, &der).unwrap();
+        let encoded = Command::new("openssl")
+            .args(["base64", "-in"])
+            .arg(&long)
+            .output()
+            .unwrap()
+            .stdout;
+        let wrap = |body: &[u8]| {
+            [
+                b"-----BEGIN CERTIFICATE-----\n",
+                body,
+                b"-----END CERTIFICATE-----\n",
+            ]
+            .concat()
+        };
+        assert_refused(inspect_certificate_pem(&wrap(&encoded)), "trailing data");
+
+        // The premise: rustls refuses both forms too.
+        let at = |name: &str| directory.path().join(name);
+        write_private(&at("key.pem"), private_key_pem(1));
+        fs::write(at("ca.pem"), authority.pem()).unwrap();
+        let load = || ircd_tls::client_config(&at("cert.pem"), &at("key.pem"), &at("ca.pem"));
+        fs::write(at("cert.pem"), &pem).unwrap();
+        load().unwrap();
+        fs::write(
+            at("cert.pem"),
+            pem.replace("CERTIFICATE", "X509 CERTIFICATE"),
+        )
+        .unwrap();
+        assert!(load().is_err());
+        fs::write(at("cert.pem"), wrap(&encoded)).unwrap();
+        assert!(load().is_err());
+    }
+
+    #[test]
+    fn a_certificate_without_a_common_name_or_from_before_1970_is_refused() {
+        if !require_mldsa() {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let at = |name: &str| directory.path().join(name).to_str().unwrap().to_owned();
+        write_private(&directory.path().join("key.pem"), private_key_pem(1));
+        for (subject, not_after, fragment) in [
+            ("/O=Nobody", "20400101000000Z", "no subject common name"),
+            ("/CN=alice", "19600101000000Z", "predates the Unix epoch"),
+        ] {
+            openssl(&[
+                "req",
+                "-x509",
+                "-new",
+                "-key",
+                &at("key.pem"),
+                "-subj",
+                subject,
+                "-not_before",
+                "19550101000000Z",
+                "-not_after",
+                not_after,
+                "-out",
+                &at("cert.pem"),
+            ]);
+            assert_refused(
+                inspect_certificate(&directory.path().join("cert.pem")),
+                fragment,
+            );
+        }
+    }
+
+    #[test]
+    fn a_certificate_signed_by_another_authority_is_refused() {
+        if !require_mldsa() {
+            return;
+        }
+        let authority = Authority::new("Test CA");
+        let ca = authority.info();
+        let issued = authority.issue_info("alice", 1);
+        verify_issued_by(&issued, &ca).unwrap();
+
+        assert_refused(
+            verify_issued_by(&issued, &Authority::new("Other CA").info()),
+            "names a different issuer",
+        );
+        assert_refused(
+            verify_issued_by(&issued, &Authority::new("Test CA").info()),
+            "signature verification failed",
+        );
+        let mut broken = issued.clone();
+        broken.der.truncate(100);
+        assert_refused(verify_issued_by(&broken, &ca), "invalid certificate");
+        broken = ca.clone();
+        broken.der.clear();
+        assert_refused(verify_issued_by(&issued, &broken), "invalid CA certificate");
+        broken = ca.clone();
+        broken.public_key.pop();
+        assert_refused(verify_issued_by(&issued, &broken), "wrong length");
+        // The last byte of the DER belongs to the signature.
+        let mut forged = issued.clone();
+        *forged.der.last_mut().unwrap() ^= 1;
+        assert!(verify_issued_by(&forged, &ca).is_err());
+
+        // Same issuer name, but a classical signature.
+        let mut classical = issued;
+        classical.der = pem_contents(&classical_certificate("Test CA"));
+        assert_refused(
+            verify_issued_by(&classical, &ca),
+            "not signed with ML-DSA-65",
+        );
+    }
+
+    fn pem_contents(pem: &str) -> Vec<u8> {
+        x509_parser::pem::parse_x509_pem(pem.as_bytes())
+            .unwrap()
+            .1
+            .contents
+    }
+
+    #[test]
+    fn a_signature_or_public_key_of_the_wrong_shape_or_origin_is_refused() {
+        let public = public_key(1);
+        let signature = key(1).sign(b"message").encode().to_vec();
+        verify_signature(&public, b"message", &signature).unwrap();
+
+        let mut long_key = public.clone();
+        long_key.push(0);
+        for wrong in [&[][..], &public[1..], &long_key] {
+            assert_refused(
+                verify_signature(wrong, b"message", &signature),
+                "wrong length",
+            );
+            assert_refused(public_key_pem(wrong), "wrong length");
+        }
+        let mut long_signature = signature.clone();
+        long_signature.push(0);
+        for wrong in [&[][..], &signature[1..], &long_signature] {
+            assert_refused(
+                verify_signature(&public, b"message", wrong),
+                "encoding is invalid",
+            );
+        }
+        let mut flipped = signature.clone();
+        flipped[0] ^= 1;
+        for (public, message, signature) in [
+            (&public, &b""[..], &signature),
+            (&public, b"messagf", &signature),
+            (&public, b"message", &flipped),
+            (&public_key(2), b"message", &signature),
+        ] {
+            assert_refused(
+                verify_signature(public, message, signature),
+                "signature verification failed",
+            );
+        }
+    }
+
+    #[test]
+    fn a_private_key_file_that_is_not_a_bounded_regular_file_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("key.pem");
+        assert_refused(load_signing_material(&path, "openssl"), "cannot read");
+        assert_refused(
+            load_signing_material(directory.path(), "openssl"),
+            "must be a regular file",
+        );
+        for size in [0, 65_537] {
+            fs::write(&path, vec![b'a'; size]).unwrap();
+            assert_refused(load_signing_material(&path, "openssl"), "invalid size");
+        }
+        fs::write(&path, b"\xff\xfe").unwrap();
+        assert_refused(
+            load_signing_material(&path, "openssl"),
+            "cannot read the private key",
+        );
+        fs::write(&path, private_key_pem(1)).unwrap();
+        assert_eq!(
+            load_signing_material(&path, "openssl")
+                .unwrap()
+                .public_key(),
+            public_key(1)
+        );
+        #[cfg(unix)]
+        {
+            let link = directory.path().join("link.pem");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert_refused(load_signing_material(&link, "openssl"), "not a symlink");
+        }
+    }
+
+    #[test]
+    fn a_private_key_that_is_corrupt_or_not_mldsa65_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("key.pem");
+        let pem = private_key_pem(1);
+        for contents in [
+            "not a key".to_owned(),
+            pem[..pem.len() / 2].to_owned(),
+            public_key_pem(&public_key(1)).unwrap(),
+            classical_certificate("alice"),
+        ] {
+            fs::write(&path, contents).unwrap();
+            assert_refused(
+                load_signing_material(&path, "openssl"),
+                "not a supported ML-DSA-65 key",
+            );
+        }
+        fs::write(&path, rcgen::KeyPair::generate().unwrap().serialize_pem()).unwrap();
+        assert_refused(
+            load_signing_material(&path, "openssl"),
+            "the private key is not an ML-DSA-65 key",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_openssl_that_is_missing_fails_or_prints_garbage_cannot_provide_a_key_or_signature() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("key.pem");
+        // Not a seed key, so loading falls back to OpenSSL.
+        fs::write(&path, "legacy").unwrap();
+        for (tool, load, sign) in [
+            (None, "cannot execute", "cannot execute"),
+            (Some("exit 1"), "not a supported", "could not sign"),
+            (
+                Some("echo garbage"),
+                "not an ML-DSA-65 key",
+                "cannot read the signature",
+            ),
+            (
+                Some("printf '\\377\\376'"),
+                "non-UTF-8 public key",
+                "cannot read the signature",
+            ),
+            (
+                // `-out <file>` is the last argument.
+                Some("for last; do :; done; [ \"$1\" = pkeyutl ] && : > \"$last\"; exit 0"),
+                "not an ML-DSA-65 key",
+                "unexpected signature length",
+            ),
+        ] {
+            let openssl = match tool {
+                Some(body) => fake_openssl(directory.path(), body),
+                None => directory.path().join("absent").to_str().unwrap().to_owned(),
+            };
+            assert_refused(load_signing_material(&path, &openssl), load);
+            let material = SigningMaterial {
+                backend: Backend::OpenSsl {
+                    key: path.clone(),
+                    openssl,
+                },
+                public_key: Vec::new(),
+            };
+            assert_refused(material.sign(b"message"), sign);
+        }
+    }
+
+    #[test]
+    fn a_signature_that_is_empty_or_implausibly_long_is_refused() {
+        for length in [0, 16_385, usize::MAX] {
+            assert_refused(
+                check_signature_length(length),
+                "unexpected signature length",
+            );
+        }
+        for length in [1, 3_309, 16_384] {
+            check_signature_length(length).unwrap();
+        }
+    }
+
+    #[test]
+    fn bounded_reads_accept_the_limit_and_refuse_empty_or_larger_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("file");
+        fs::write(&path, [0_u8; 32]).unwrap();
+        assert_eq!(read_limited(&path, 32).unwrap().len(), 32);
+        assert_refused(read_limited(&path, 31), "invalid size");
+        fs::write(&path, b"").unwrap();
+        assert_refused(read_limited(&path, 32), "invalid size");
+        assert_refused(
+            read_limited(&directory.path().join("no"), 32),
+            "cannot read",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_without_read_permission_is_reported() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("file");
+        fs::write(&path, b"x").unwrap();
+        set_mode(&path, 0o000);
+        // Root ignores permission bits.
+        if fs::File::open(&path).is_err() {
+            assert_refused(read_limited(&path, 32), "Permission denied");
+            assert_refused(inspect_certificate(&path), "Permission denied");
+            assert_refused(load_signing_material(&path, "openssl"), "Permission denied");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_in_place_of_the_private_directory_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target");
+        fs::create_dir(&target).unwrap();
+        set_mode(&target, 0o700);
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_refused(create_private_directory(&link), "not a symlink or file");
+        let dangling = directory.path().join("dangling");
+        std::os::unix::fs::symlink(directory.path().join("absent"), &dangling).unwrap();
+        assert_refused(create_private_directory(&dangling), "cannot create");
+        assert!(create_private_directory(Path::new("")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_group_or_world_permission_bit_makes_a_private_key_unusable() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("key.pem");
+        fs::write(&path, b"key").unwrap();
+        for mode in [0o601, 0o602, 0o604, 0o610, 0o620, 0o640] {
+            set_mode(&path, mode);
+            assert_refused(
+                ensure_private_key_permissions(&path),
+                "accessible by other users",
+            );
+        }
+        set_mode(&path, 0o400);
+        ensure_private_key_permissions(&path).unwrap();
+        assert_refused(
+            ensure_private_key_permissions(directory.path()),
+            "must be a regular file",
+        );
+    }
+
+    #[test]
+    fn an_atomic_write_to_an_impossible_path_fails_without_leftovers() {
+        let directory = tempfile::tempdir().unwrap();
+        for (path, fragment) in [
+            (PathBuf::new(), "must include a directory"),
+            (PathBuf::from("bare"), "must include a directory"),
+            (PathBuf::from("/"), "must include a directory"),
+            (directory.path().join(".."), "must include a file name"),
+            (directory.path().join("absent/file"), "cannot create"),
+            (directory.path().join("nul\0"), "cannot create"),
+        ] {
+            assert_refused(write_atomic(&path, b"x", 0o600), fragment);
+        }
+        let occupied = directory.path().join("occupied");
+        fs::create_dir(&occupied).unwrap();
+        assert_refused(write_atomic(&occupied, b"x", 0o600), "cannot replace");
+        assert_eq!(file_names(directory.path()), ["occupied"]);
+    }
+
+    #[test]
+    fn a_new_file_is_never_written_over_an_existing_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("file");
+        write_new(&path, b"first", 0o600).unwrap();
+        assert_refused(write_new(&path, b"second", 0o600), "cannot create");
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        #[cfg(unix)]
+        assert_refused(
+            restrict_mode(&directory.path().join("absent"), 0o600),
+            "cannot set permissions",
+        );
     }
 }

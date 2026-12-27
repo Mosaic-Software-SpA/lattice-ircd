@@ -34,9 +34,7 @@ impl AccountKey {
     /// Returns a JavaScript exception when the seed length is wrong.
     #[wasm_bindgen(constructor)]
     pub fn new(seed: &[u8]) -> Result<AccountKey, JsValue> {
-        let seed: [u8; 32] = seed
-            .try_into()
-            .map_err(|_| JsValue::from_str("the account seed must be exactly 32 bytes"))?;
+        let seed = parse_seed(seed).map_err(JsValue::from_str)?;
         Ok(Self {
             key: SigningKey::<MlDsa65>::from_seed(&seed.into()),
         })
@@ -100,7 +98,12 @@ impl AccountKey {
 /// Returns a JavaScript exception for unsupported difficulties.
 #[wasm_bindgen]
 pub fn solve_pow(account: &str, nonce: &str, difficulty: u32) -> Result<String, JsValue> {
-    check_difficulty(difficulty).map_err(JsValue::from_str)?;
+    find_solution(account, nonce, difficulty).map_err(JsValue::from_str)
+}
+
+/// The host-testable body of [`solve_pow`].
+fn find_solution(account: &str, nonce: &str, difficulty: u32) -> Result<String, &'static str> {
+    check_difficulty(difficulty)?;
     let mut counter = 0_u64;
     loop {
         let solution = format!("{counter:x}");
@@ -116,6 +119,12 @@ pub fn solve_pow(account: &str, nonce: &str, difficulty: u32) -> Result<String, 
         }
         counter = counter.wrapping_add(1);
     }
+}
+
+/// Require exactly 32 seed bytes.
+fn parse_seed(seed: &[u8]) -> Result<[u8; 32], &'static str> {
+    seed.try_into()
+        .map_err(|_| "the account seed must be exactly 32 bytes")
 }
 
 /// Refuse a difficulty the solver would never finish or that proves nothing.
@@ -208,6 +217,64 @@ mod tests {
         assert!(check_difficulty(u32::MAX).is_err());
         assert!(check_difficulty(1).is_ok());
         assert!(check_difficulty(MAX_DIFFICULTY).is_ok());
+    }
+
+    #[test]
+    fn a_seed_that_is_not_exactly_32_bytes_is_refused() {
+        for length in [0, 1, 31, 33, 64] {
+            assert_eq!(
+                parse_seed(&vec![7; length]),
+                Err("the account seed must be exactly 32 bytes"),
+                "{length}"
+            );
+        }
+        assert_eq!(parse_seed(&[7; 32]), Ok([7; 32]));
+    }
+
+    #[test]
+    fn the_solver_refuses_a_difficulty_it_cannot_serve_instead_of_looping() {
+        for difficulty in [0, MAX_DIFFICULTY + 1, 256, u32::MAX] {
+            assert_eq!(
+                find_solution("alice", "nonce", difficulty),
+                Err("unsupported proof-of-work difficulty")
+            );
+        }
+        // Account and nonce are opaque to the solver; the server judges them.
+        for (account, nonce) in [("", ""), ("älice", "\0\r\n"), ("a:b", "c")] {
+            assert!(find_solution(account, nonce, 1).is_ok());
+        }
+    }
+
+    #[test]
+    fn leading_zero_bits_are_counted_across_bytes_and_for_degenerate_digests() {
+        for (digest, bits) in [
+            (&[][..], 0),
+            (&[0xff], 0),
+            (&[0x80, 0], 0),
+            (&[0x01, 0], 7),
+            (&[0, 0x7f], 9),
+            (&[0, 0], 16),
+        ] {
+            assert_eq!(leading_zero_bits(digest), bits, "{digest:?}");
+        }
+    }
+
+    #[test]
+    fn empty_and_boundary_bytes_are_hex_encoded_with_both_digits() {
+        assert_eq!(hex(&[]), "");
+        assert_eq!(hex(&[0x00, 0x0f, 0xf0, 0xff]), "000ff0ff");
+    }
+
+    #[test]
+    fn an_empty_non_ascii_or_control_character_message_is_still_signed_verifiably() {
+        let key = AccountKey::new(&[7; 32]).unwrap();
+        let public = key.key.verifying_key();
+        for message in ["", "\0\r\n", "nöñce"] {
+            let signature = hex_decode(&key.sign_hex(message).unwrap());
+            let signature = ml_dsa::Signature::<MlDsa65>::try_from(signature.as_slice()).unwrap();
+            public.verify(message.as_bytes(), &signature).unwrap();
+            assert!(public.verify(b"another", &signature).is_err());
+        }
     }
 
     fn hex_decode(value: &str) -> Vec<u8> {
