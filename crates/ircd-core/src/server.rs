@@ -1024,4 +1024,25 @@ mod tests {
         run(&mut state, 1, "QUIT");
         assert!(state.connection(1).is_none());
     }
+
+    #[test]
+    fn hostile_text_reaches_the_recipient_as_exactly_one_message() {
+        for text in hostile_values() {
+            let mut state = server();
+            run(&mut state, 2, "AWAY :lunch");
+            state.take_outbox();
+            let params = vec![b"BOB@irc.test".to_vec(), text.clone()];
+            let message = Message::new(Command::Named("PRIVMSG".to_owned()), params);
+            state.handle(1, message, NOW);
+            let sent = state.take_outbox();
+            let to_bob: Vec<_> = sent.iter().filter(|outbound| outbound.conn == 2).collect();
+            assert_eq!((sent.len(), to_bob.len()), (2, 1), "{text:?}");
+            let read = Message::parse(&to_bob[0].line).unwrap();
+            assert_eq!(read.param(0), Some(&b"bob"[..]));
+            assert!(
+                text.starts_with(read.text()),
+                "only cutting to length may alter the text"
+            );
+        }
+    }
 }
