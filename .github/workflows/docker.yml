@@ -38,9 +38,10 @@ on:
         type: boolean
         default: false
 
+# Jobs that push request `packages: write` themselves; a pull request build
+# never holds a token that can write to the registry.
 permissions:
   contents: read
-  packages: write
 
 concurrency:
   group: docker-${{ github.ref }}
@@ -52,6 +53,7 @@ env:
 jobs:
   build:
     name: build ${{ matrix.arch }}
+    if: github.event_name == 'pull_request'
     strategy:
       fail-fast: false
       matrix:
@@ -70,20 +72,15 @@ jobs:
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
           test -n "$version"
-          if [ "${{ github.ref_type }}" = "tag" ]; then
-            test "${{ github.ref_name }}" = "v$version"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            test "$GITHUB_REF_NAME" = "v$version"
           fi
           {
             echo "version=$version"
             echo "short=$(git rev-parse --short=7 HEAD)"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Log in to GHCR
-        if: github.event_name != 'pull_request'
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-
       - name: Build and smoke-test the image
-        if: github.event_name == 'pull_request'
         env:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
@@ -112,8 +109,44 @@ jobs:
             exit 1
           fi
 
+  push:
+    name: build and push ${{ matrix.arch }}
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Derive version
+        id: meta
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          test -n "$version"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            test "$GITHUB_REF_NAME" = "v$version"
+          fi
+          {
+            echo "version=$version"
+            echo "short=$(git rev-parse --short=7 HEAD)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
       - name: Build and push the per-architecture image
-        if: github.event_name != 'pull_request'
         env:
           VERSION: ${{ steps.meta.outputs.version }}
           SHORT: ${{ steps.meta.outputs.short }}
@@ -129,24 +162,31 @@ jobs:
   manifest:
     name: publish manifest
     if: github.event_name != 'pull_request'
-    needs: build
+    needs: push
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Log in to GHCR
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
 
       - name: Publish the multi-architecture tags
+        env:
+          RELEASE_INPUT: ${{ github.event.inputs.release }}
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
           short=$(git rev-parse --short=7 HEAD)
           publish_release=false
-          if [ "${{ github.ref_type }}" = "tag" ]; then
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
             publish_release=true
           fi
-          if [ "${{ github.event.inputs.release }}" = "true" ] && [ "${{ github.ref_name }}" = "main" ]; then
+          if [ "$RELEASE_INPUT" = "true" ] && [ "$GITHUB_REF_NAME" = "main" ]; then
             publish_release=true
           fi
           if [ "$publish_release" = "true" ]; then
@@ -155,7 +195,7 @@ jobs:
               --tag "$IMAGE:latest" \
               "$IMAGE:sha-$short-amd64" \
               "$IMAGE:sha-$short-arm64"
-          elif [ "${{ github.ref_name }}" = "main" ]; then
+          elif [ "$GITHUB_REF_NAME" = "main" ]; then
             docker buildx imagetools create \
               --tag "$IMAGE:main" \
               "$IMAGE:sha-$short-amd64" \
@@ -168,19 +208,21 @@ jobs:
           fi
 
       - name: Verify the published manifest
+        env:
+          RELEASE_INPUT: ${{ github.event.inputs.release }}
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
           short=$(git rev-parse --short=7 HEAD)
           publish_release=false
-          if [ "${{ github.ref_type }}" = "tag" ]; then
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
             publish_release=true
           fi
-          if [ "${{ github.event.inputs.release }}" = "true" ] && [ "${{ github.ref_name }}" = "main" ]; then
+          if [ "$RELEASE_INPUT" = "true" ] && [ "$GITHUB_REF_NAME" = "main" ]; then
             publish_release=true
           fi
           if [ "$publish_release" = "true" ]; then
             ref="$IMAGE:$version"
-          elif [ "${{ github.ref_name }}" = "main" ]; then
+          elif [ "$GITHUB_REF_NAME" = "main" ]; then
             ref="$IMAGE:main"
           else
             ref="$IMAGE:sha-$short"

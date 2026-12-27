@@ -1,9 +1,9 @@
 # OpenBSD ports skeleton — `net/lattice-ircd`
 
 This is a copy-ready skeleton for the OpenBSD ports tree. It is **not
-submitted**, and it intentionally has no `distinfo`: the 0.1.3 release asset it
-points at has not been published yet. `make makesum` fills that in on release
-day.
+submitted**. It still describes 0.1.3 and has no `distinfo`: `make makesum`
+creates that in a ports tree. For a newer release, set `V` in the `Makefile`
+and regenerate `crates.inc` first; the steps below use 0.1.3 as the example.
 
 ## Layout
 

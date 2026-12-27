@@ -13,9 +13,55 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Both builds upload into one draft: immutable releases reject asset uploads
+  # once published, and two jobs creating the draft themselves could race and
+  # leave two. The publish job flips it only after everything is present.
+  draft:
+    name: create the draft release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Create the draft unless it exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          test -n "$version"
+          release_tag="v$version"
+          if test "$GITHUB_REF_TYPE" = "tag"; then
+            test "$GITHUB_REF_NAME" = "$release_tag"
+          fi
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$release_tag^{commit}")"
+          if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            is_draft=$(gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" \
+              --json isDraft -q .isDraft)
+            if [ "$is_draft" != "true" ]; then
+              echo "::error::release $release_tag is already published; immutable releases reject new assets"
+              exit 1
+            fi
+          else
+            gh release create "$release_tag" --repo "$GITHUB_REPOSITORY" --draft \
+              --title "Lattice $version" \
+              --notes "Prebuilt x86_64 and aarch64 payloads for the lattice-ircd-bin AUR package."
+          fi
+
+  # Publishing cannot be undone, so it waits for this check as well.
+  reproducible:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/reproducible.yml
+
   build:
     name: build lattice-ircd-bin
+    needs: draft
     runs-on: ubuntu-latest
+    # Deliberately not pinned to a digest: Arch is rolling, the first step
+    # runs `pacman -Syu`, and a stale image eventually fails on an expired
+    # keyring. The same applies to the aarch64 image below.
     container: archlinux:latest
     timeout-minutes: 90
     steps:
@@ -43,6 +89,9 @@ jobs:
             release_tag="v$version"
             git rev-parse --verify "refs/tags/$release_tag" >/dev/null
           fi
+          # A manual run from a branch must not attach binaries built from
+          # anything but the tagged commit.
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$release_tag^{commit}")"
           {
             echo "VERSION=$version"
             echo "PAYLOAD=lattice-ircd-$version-x86_64"
@@ -80,21 +129,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            is_draft=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-              --json isDraft -q .isDraft)
-            if [ "$is_draft" != "true" ]; then
-              echo "::error::release $RELEASE_TAG is already published; immutable releases reject new assets"
-              exit 1
-            fi
-          else
-            # Upload into a draft: immutable releases reject asset uploads once
-            # published, so the publish job flips the release only after every
-            # payload and the source tarball are present.
-            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft \
-              --title "Lattice $VERSION" \
-              --notes "Prebuilt x86_64 and aarch64 payloads for the lattice-ircd-bin AUR package."
-          fi
           gh release upload "$RELEASE_TAG" "/tmp/$PAYLOAD.tar.gz" \
             --repo "$GITHUB_REPOSITORY" --clobber
 
@@ -154,6 +188,7 @@ jobs:
 
   build-aarch64:
     name: build aarch64 payload
+    needs: draft
     runs-on: ubuntu-24.04-arm
     container: menci/archlinuxarm:latest
     timeout-minutes: 90
@@ -184,6 +219,9 @@ jobs:
             release_tag="v$version"
             git rev-parse --verify "refs/tags/$release_tag" >/dev/null
           fi
+          # A manual run from a branch must not attach binaries built from
+          # anything but the tagged commit.
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$release_tag^{commit}")"
           {
             echo "VERSION=$version"
             echo "PAYLOAD=lattice-ircd-$version-aarch64"
@@ -219,18 +257,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            is_draft=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-              --json isDraft -q .isDraft)
-            if [ "$is_draft" != "true" ]; then
-              echo "::error::release $RELEASE_TAG is already published; immutable releases reject new assets"
-              exit 1
-            fi
-          else
-            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft \
-              --title "Lattice $VERSION" \
-              --notes "Prebuilt x86_64 and aarch64 payloads for the lattice-ircd-bin AUR package."
-          fi
           gh release upload "$RELEASE_TAG" "/tmp/$PAYLOAD.tar.gz" \
             --repo "$GITHUB_REPOSITORY" --clobber
 
@@ -243,7 +269,7 @@ jobs:
 
   publish:
     name: publish the GitHub Release
-    needs: [build, build-aarch64]
+    needs: [build, build-aarch64, reproducible]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -264,6 +290,7 @@ jobs:
           else
             git rev-parse --verify "refs/tags/$release_tag" >/dev/null
           fi
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$release_tag^{commit}")"
           # Publishing an immutable release is a one-way door: verify every
           # asset first so a missing upload never ships as a broken release.
           for asset in \

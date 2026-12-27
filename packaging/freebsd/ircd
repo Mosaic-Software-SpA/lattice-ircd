@@ -17,8 +17,6 @@ desc="Post-quantum IRC server"
 pidfile="/var/run/${name}.pid"
 command="/usr/sbin/daemon"
 procname="/usr/local/bin/ircd"
-command_args="-f -s notice -T ${name} -p ${pidfile} -u ircd /usr/local/bin/ircd --config /usr/local/etc/ircd/ircd.toml"
-required_files="/usr/local/etc/ircd/ircd.toml"
 start_precmd="ircd_prestart"
 extra_commands="reload"
 reload_cmd="ircd_reload"
@@ -42,5 +40,10 @@ ircd_reload()
 
 load_rc_config $name
 : ${ircd_enable:="NO"}
+# ircd_flags would go to daemon(8), not to the server.
+: ${ircd_config:="/usr/local/etc/ircd/ircd.toml"}
+
+command_args="-f -s notice -T ${name} -p ${pidfile} -u ircd /usr/local/bin/ircd --config ${ircd_config}"
+required_files="${ircd_config}"
 
 run_rc_command "$1"

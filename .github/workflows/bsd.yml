@@ -106,8 +106,12 @@ jobs:
           arch: "x86_64"
           copyback: false
           prepare: |
+            # A fixed rustup release, checked before it runs. To update, take
+            # both values from the archive directory of the new version.
             fetch -q -o /tmp/rustup-init \
-              https://static.rust-lang.org/rustup/dist/x86_64-unknown-freebsd/rustup-init
+              https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-unknown-freebsd/rustup-init
+            test "$(sha256 -q /tmp/rustup-init)" = \
+              91fa8da0a23e5589aeac069f2054f62d0e0351dfa8f15b3bb660f9bb24b51e17 || exit 1
             chmod +x /tmp/rustup-init
           run: |
             export RUSTUP_HOME="$HOME/.rustup"

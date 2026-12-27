@@ -98,6 +98,6 @@ EXPOSE 6697
 STOPSIGNAL SIGTERM
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD ["/usr/local/bin/lattice-ircd", "--version"]
+  CMD ["/usr/local/bin/lattice-ircd", "--config", "/etc/lattice-ircd/ircd.toml", "--healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/lattice-ircd", "--config", "/etc/lattice-ircd/ircd.toml"]

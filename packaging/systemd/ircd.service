@@ -52,8 +52,10 @@ RestrictSUIDSGID=true
 LockPersonality=true
 MemoryDenyWriteExecute=true
 
-# Listeners only: no DNS, no outbound connections. AF_UNIX is kept for the
-# C library's local service lookups; remove it if your build never needs it.
+# The server only listens: it makes no DNS queries or outbound connections.
+# This setting does not enforce that; use a firewall if you need it enforced.
+# AF_UNIX is kept for the C library's local service lookups; remove it if your
+# build never needs it.
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
