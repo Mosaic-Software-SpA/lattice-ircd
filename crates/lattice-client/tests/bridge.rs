@@ -20,12 +20,19 @@ use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
 fn require_mldsa() -> bool {
-    Command::new("openssl")
+    let available = Command::new("openssl")
         .args(["list", "-signature-algorithms"])
         .output()
         .is_ok_and(|output| {
             output.status.success() && String::from_utf8_lossy(&output.stdout).contains("ML-DSA-65")
-        })
+        });
+    // A missing ML-DSA implementation is a skip by default, but a failure
+    // when the CI gauntlet demands post-quantum coverage.
+    assert!(
+        available || std::env::var_os("IRCD_REQUIRE_PQ_TESTS").is_none(),
+        "needs OpenSSL with ML-DSA support; IRCD_REQUIRE_PQ_TESTS forbids skipping"
+    );
+    available
 }
 
 fn run(command: &mut Command) {
@@ -146,6 +153,7 @@ fn config(directory: &Path, server: String) -> ClientConfig {
         check_interval_hours: 6,
         max_connections: 8,
         openssl: "openssl".to_owned(),
+        local_password: None,
     }
 }
 
@@ -293,4 +301,89 @@ async fn the_bridge_refuses_to_start_with_a_private_key_other_users_can_read() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("accessible by other users"));
+}
+
+async fn bridge_with_password(pki: &Pki, password: &str) -> (u16, tokio::task::JoinHandle<()>) {
+    let server_port = spawn_echo_server(pki).await;
+    let config_dir = install_credentials(pki);
+    let mut config = config(config_dir.path(), format!("127.0.0.1:{server_port}"));
+    config.local_password = Some(password.to_owned());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bridge_port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        let directory = config_dir.path().to_path_buf();
+        let _ = bridge::serve(listener, config, directory).await;
+    });
+    (bridge_port, task)
+}
+
+async fn read_all(local: &mut TcpStream) -> String {
+    let mut data = Vec::new();
+    let _ = timeout(Duration::from_secs(10), local.read_to_end(&mut data)).await;
+    String::from_utf8_lossy(&data).into_owned()
+}
+
+#[tokio::test]
+async fn a_local_client_with_the_bridge_password_is_connected_and_the_password_is_not_forwarded() {
+    if !require_mldsa() {
+        eprintln!("SKIP: needs OpenSSL with ML-DSA support");
+        return;
+    }
+    let pki = Pki::generate();
+    let (port, task) = bridge_with_password(&pki, "correct-horse-battery").await;
+    let mut local = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    local
+        .write_all(b"PASS correct-horse-battery\r\nPING\r\n")
+        .await
+        .unwrap();
+    // The echo server returns exactly what the bridge forwarded.
+    let mut reply = [0_u8; 6];
+    timeout(Duration::from_secs(10), local.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&reply, b"PING\r\n");
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_local_client_without_the_bridge_password_is_refused_before_any_upstream_connection() {
+    if !require_mldsa() {
+        eprintln!("SKIP: needs OpenSSL with ML-DSA support");
+        return;
+    }
+    let pki = Pki::generate();
+    for attempt in [
+        &b"NICK mallory\r\nUSER m 0 * :m\r\n"[..],
+        b"PASS wrong-password-entirely\r\nNICK mallory\r\n",
+        b"PASS\r\n",
+        b"PASS correct-horse-battery-and-more\r\n",
+    ] {
+        let (port, task) = bridge_with_password(&pki, "correct-horse-battery").await;
+        let mut local = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        local.write_all(attempt).await.unwrap();
+        let text = read_all(&mut local).await;
+        assert!(
+            text.contains("ERROR :Bridge password required"),
+            "{attempt:?} -> {text:?}"
+        );
+        // Nothing the client sent was echoed by the upstream server.
+        assert!(!text.contains("mallory"), "{text:?}");
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn an_overlong_first_line_is_refused_when_a_bridge_password_is_set() {
+    if !require_mldsa() {
+        eprintln!("SKIP: needs OpenSSL with ML-DSA support");
+        return;
+    }
+    let pki = Pki::generate();
+    let (port, task) = bridge_with_password(&pki, "correct-horse-battery").await;
+    let mut local = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let _ = local.write_all(&vec![b'A'; 4096]).await;
+    let text = read_all(&mut local).await;
+    assert!(text.contains("ERROR :Bridge password required"), "{text:?}");
+    task.abort();
 }

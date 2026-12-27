@@ -20,7 +20,7 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:6667";
 
 /// On-disk client configuration.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientConfig {
     /// Account name embedded in the certificate common name.
@@ -50,6 +50,38 @@ pub struct ClientConfig {
     /// OpenSSL binary used only to sign renewals for legacy expanded keys.
     #[serde(default = "default_openssl")]
     pub openssl: String,
+    /// Password a local IRC client must send as `PASS` before the bridge
+    /// connects it. Loopback is reachable by every process on the machine, so
+    /// without this any local user can use the account's certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_password: Option<String>,
+}
+
+/// Shortest accepted bridge password.
+pub const MIN_LOCAL_PASSWORD_LENGTH: usize = 16;
+
+impl std::fmt::Debug for ClientConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ClientConfig")
+            .field("account", &self.account)
+            .field("server", &self.server)
+            .field("registrar", &self.registrar)
+            .field("listen", &self.listen)
+            .field("certificate", &self.certificate)
+            .field("private_key", &self.private_key)
+            .field("ca", &self.ca)
+            .field("renew_before_days", &self.renew_before_days)
+            .field("check_interval_hours", &self.check_interval_hours)
+            .field("max_connections", &self.max_connections)
+            .field("openssl", &self.openssl)
+            // Never printed: debug output ends up in logs.
+            .field(
+                "local_password",
+                &self.local_password.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 fn default_listen() -> String {
@@ -213,6 +245,9 @@ impl ClientConfig {
         if !(1..=1024).contains(&self.max_connections) {
             bail!("max_connections must be between 1 and 1024");
         }
+        if let Some(password) = &self.local_password {
+            validate_local_password(password)?;
+        }
         Ok(())
     }
 
@@ -274,8 +309,10 @@ impl ClientConfig {
 }
 
 fn validate_server(server: &str) -> Result<()> {
-    ServerAddress::parse(server)?;
-    Ok(())
+    let address = ServerAddress::parse(server)?;
+    // The host is also the TLS server name the certificate is checked
+    // against, so it must be one before anything is written or dialled.
+    crate::bridge::validate_server_name(&address.host)
 }
 
 fn validate_registrar(registrar: &str) -> Result<()> {
@@ -294,6 +331,20 @@ fn validate_registrar(registrar: &str) -> Result<()> {
     let authority = rest.split('/').next().unwrap_or_default();
     if authority.is_empty() || authority.contains('@') {
         bail!("registrar URL must name a host without embedded credentials");
+    }
+    Ok(())
+}
+
+fn validate_local_password(password: &str) -> Result<()> {
+    if !(MIN_LOCAL_PASSWORD_LENGTH..=128).contains(&password.len()) {
+        bail!("local_password must contain between {MIN_LOCAL_PASSWORD_LENGTH} and 128 characters");
+    }
+    // It travels as a single IRC parameter, so it cannot contain a space or
+    // start with a colon.
+    if password.starts_with(':') || !password.chars().all(|c| c.is_ascii_graphic()) {
+        bail!(
+            "local_password may only contain printable ASCII without spaces and must not start with ':'"
+        );
     }
     Ok(())
 }
@@ -381,6 +432,7 @@ mod tests {
             check_interval_hours: DEFAULT_CHECK_INTERVAL_HOURS,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             openssl: default_openssl(),
+            local_password: None,
         }
     }
 
@@ -411,6 +463,65 @@ mod tests {
         let v6 = ServerAddress::parse("[2001:db8::1]:7000").unwrap();
         assert_eq!(v6.host, "2001:db8::1");
         assert_eq!(v6.port, 7000);
+    }
+
+    #[test]
+    fn a_local_password_is_optional_but_must_be_strong_and_a_single_irc_parameter() {
+        let mut config = valid();
+        assert!(config.validate().is_ok());
+        config.local_password = Some("correct-horse-battery".to_owned());
+        assert!(config.validate().is_ok());
+        for weak in [
+            "short",
+            "",
+            "has a space in the middle",
+            ":starts-with-a-colon-x",
+            "control\u{7}character-here",
+            "non-ascii-pässword-here",
+        ] {
+            config.local_password = Some(weak.to_owned());
+            assert!(config.validate().is_err(), "{weak:?} was accepted");
+        }
+        config.local_password = Some("x".repeat(129));
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn the_local_password_never_appears_in_debug_output() {
+        let mut config = valid();
+        config.local_password = Some("correct-horse-battery".to_owned());
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("correct-horse-battery"), "{debug}");
+        assert!(debug.contains("<redacted>"));
+    }
+
+    #[test]
+    fn an_unset_local_password_is_omitted_from_the_written_configuration() {
+        let text = toml::to_string(&ClientFile { client: valid() }).unwrap();
+        assert!(!text.contains("local_password"));
+    }
+
+    #[test]
+    fn a_server_host_that_is_not_a_dns_name_or_ip_literal_is_refused() {
+        let mut config = valid();
+        for server in [
+            "irc_bad!host:6697",
+            "-leading.example:6697",
+            "a..b:6697",
+            "[::1:6697",
+        ] {
+            config.server = server.to_owned();
+            assert!(config.validate().is_err(), "{server} was accepted");
+        }
+        for server in [
+            "irc.example.com",
+            "127.0.0.1:6697",
+            "[::1]:6697",
+            "localhost:1",
+        ] {
+            config.server = server.to_owned();
+            assert!(config.validate().is_ok(), "{server} was refused");
+        }
     }
 
     #[test]

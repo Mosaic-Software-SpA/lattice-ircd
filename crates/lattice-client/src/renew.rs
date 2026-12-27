@@ -200,6 +200,10 @@ fn validate_returned_certificate(
             "the registration service returned a different CA certificate; refusing to rotate the trust anchor"
         );
     }
+    // Installing a certificate the server will not accept would lock the user
+    // out, so the signature is checked before the working one is replaced.
+    cert::verify_issued_by(&info, &pinned_ca)
+        .context("the renewed certificate is not signed by the pinned CA")?;
     Ok(())
 }
 
@@ -223,6 +227,10 @@ fn http_agent() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(45)))
         .timeout_connect(Some(Duration::from_secs(10)))
+        // The request carries a possession signature for this registrar
+        // only: never downgrade to plaintext and never follow a redirect.
+        .https_only(true)
+        .max_redirects(0)
         .build();
     ureq::Agent::new_with_config(config)
 }
@@ -264,5 +272,19 @@ mod tests {
         assert!(validate_nonce(&"z".repeat(64)).is_err());
         assert!(validate_nonce(&"a".repeat(63)).is_err());
         assert!(validate_nonce(&"a".repeat(64)).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod agent_tests {
+    use super::http_agent;
+
+    #[test]
+    fn the_renewal_agent_never_follows_redirects_and_never_speaks_plaintext() {
+        // The renewal request carries a possession signature: it goes to the
+        // configured HTTPS registrar and nowhere a redirect points.
+        let agent = http_agent();
+        assert!(agent.config().https_only());
+        assert_eq!(agent.config().max_redirects(), 0);
     }
 }

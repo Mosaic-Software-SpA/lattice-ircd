@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use tokio::io::{AsyncWriteExt, copy_bidirectional};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
@@ -22,6 +22,12 @@ use crate::config::ClientConfig;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Pause after a failed accept so a persistent error cannot spin a core.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+/// How long a local client has to send the bridge password.
+const LOCAL_PASSWORD_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest first line read while waiting for the bridge password.
+const MAX_LOCAL_LINE_BYTES: usize = 512;
 
 struct BridgeState {
     config: ClientConfig,
@@ -81,6 +87,9 @@ pub async fn run(config: ClientConfig, config_dir: PathBuf) -> Result<()> {
 /// a connection fails fatally.
 pub async fn serve(listener: TcpListener, config: ClientConfig, config_dir: PathBuf) -> Result<()> {
     config.validate()?;
+    if let Some(warning) = open_bridge_warning(&config) {
+        warn!(listen = %config.listen, "{warning}");
+    }
     let connector = TlsConnector::from(Arc::new(build_connector(&config, &config_dir)?));
     let server = config.server_address()?;
     let server_name = ServerName::try_from(server.host.clone())
@@ -97,10 +106,16 @@ pub async fn serve(listener: TcpListener, config: ClientConfig, config_dir: Path
 
 async fn accept_loop(listener: TcpListener, state: Arc<BridgeState>) -> Result<()> {
     loop {
-        let (local, _) = listener
-            .accept()
-            .await
-            .context("cannot accept a local connection")?;
+        // A failed accept (descriptor exhaustion, an aborted connection) is
+        // transient. Ending the bridge would also end certificate renewal.
+        let local = match listener.accept().await {
+            Ok((local, _)) => local,
+            Err(error) => {
+                warn!(error = %error, "cannot accept a local connection");
+                tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                continue;
+            }
+        };
         let permit = state
             .semaphore
             .clone()
@@ -132,6 +147,21 @@ async fn proxy_connection(mut local: TcpStream, state: &BridgeState) -> Result<(
             return Err(error);
         }
     };
+    // Loopback is shared by every process on the machine. When a bridge
+    // password is configured, nothing is opened upstream for a client that
+    // has not presented it.
+    let leftover = match &state.config.local_password {
+        Some(password) => match authenticate_local(&mut local, password).await {
+            Some(leftover) => leftover,
+            None => {
+                let line = b"ERROR :Bridge password required\r\n";
+                let _ = timeout(Duration::from_millis(250), local.write_all(line)).await;
+                let _ = timeout(Duration::from_millis(250), local.shutdown()).await;
+                bail!("a local client did not present the bridge password");
+            }
+        },
+        None => Vec::new(),
+    };
     let connector = refresh_connector(state);
 
     let upstream = async {
@@ -162,6 +192,15 @@ async fn proxy_connection(mut local: TcpStream, state: &BridgeState) -> Result<(
         }
     };
 
+    if !leftover.is_empty()
+        && let Err(error) = remote
+            .write_all(&leftover)
+            .await
+            .context("the bridged connection failed")
+    {
+        report_upstream_failure(&mut local, &error).await;
+        return Err(error);
+    }
     if let Err(error) = copy_bidirectional(&mut local, &mut remote)
         .await
         .context("the bridged connection failed")
@@ -170,6 +209,53 @@ async fn proxy_connection(mut local: TcpStream, state: &BridgeState) -> Result<(
         return Err(error);
     }
     Ok(())
+}
+
+/// Read the first line from a local client and check it is `PASS <password>`.
+///
+/// Returns the bytes received after that line, which belong to the IRC
+/// session, or `None` when the password is missing, wrong, late, or the line
+/// is too long. The password line itself is consumed and never forwarded.
+async fn authenticate_local(local: &mut TcpStream, password: &str) -> Option<Vec<u8>> {
+    let mut received = Vec::new();
+    let mut chunk = [0_u8; 512];
+    let line_end = timeout(LOCAL_PASSWORD_TIMEOUT, async {
+        loop {
+            if let Some(position) = received.iter().position(|byte| *byte == b'\n') {
+                return Some(position);
+            }
+            if received.len() > MAX_LOCAL_LINE_BYTES {
+                return None;
+            }
+            match local.read(&mut chunk).await {
+                Ok(0) | Err(_) => return None,
+                Ok(count) => received.extend_from_slice(&chunk[..count]),
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten()?;
+    let line = received.get(..line_end)?;
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let (command, argument) = line.split_at(line.iter().position(|byte| *byte == b' ')?);
+    let argument = argument.get(1..)?;
+    let argument = argument.strip_prefix(b":").unwrap_or(argument);
+    if !command.eq_ignore_ascii_case(b"PASS") || !constant_time_eq(argument, password.as_bytes()) {
+        return None;
+    }
+    received.get(line_end + 1..).map(<[u8]>::to_vec)
+}
+
+/// Compare two byte strings without an early exit on the first difference.
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter()
+        .zip(right)
+        .fold(0_u8, |difference, (a, b)| difference | (a ^ b))
+        == 0
 }
 
 /// Tell the local client why the bridge could not reach the IRC server.
@@ -245,6 +331,16 @@ async fn renewal_loop(config: ClientConfig, config_dir: PathBuf) {
     }
 }
 
+/// The start-up warning for a bridge that any local process can use, or
+/// `None` when a bridge password is configured.
+#[must_use]
+pub fn open_bridge_warning(config: &ClientConfig) -> Option<&'static str> {
+    config.local_password.is_none().then_some(
+        "no local_password is set: any process on this machine can use this \
+         account's certificate through the bridge",
+    )
+}
+
 /// Validate the server name without performing I/O.
 ///
 /// # Errors
@@ -283,6 +379,24 @@ mod tests {
     }
 
     #[test]
+    fn constant_time_comparison_matches_only_identical_byte_strings() {
+        assert!(constant_time_eq(b"secret", b"secret"));
+        assert!(!constant_time_eq(b"secret", b"secreT"));
+        assert!(!constant_time_eq(b"secret", b"secret1"));
+        assert!(!constant_time_eq(b"", b"x"));
+        assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn a_bridge_without_a_password_warns_and_one_with_a_password_does_not() {
+        let mut config = test_config();
+        let warning = open_bridge_warning(&config).unwrap();
+        assert!(warning.contains("local_password"));
+        config.local_password = Some("correct-horse-battery".to_owned());
+        assert!(open_bridge_warning(&config).is_none());
+    }
+
+    #[test]
     fn a_loopback_listener_is_accepted() {
         require_loopback_listener(&test_config()).unwrap();
     }
@@ -300,6 +414,7 @@ mod tests {
             check_interval_hours: 6,
             max_connections: 8,
             openssl: "openssl".to_owned(),
+            local_password: None,
         }
     }
 }
