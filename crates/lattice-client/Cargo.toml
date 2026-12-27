@@ -40,4 +40,3 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_
 [dev-dependencies]
 ircd-cert = { version = "0.2.0", path = "../ircd-cert" }
 rcgen = "0.14.12"
-tempfile = "3.27.0"

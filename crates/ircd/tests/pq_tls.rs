@@ -20,7 +20,7 @@ use ircd::tls::{
     load_certificates, load_private_key, load_root_store, post_quantum_provider, server_config,
 };
 use rustls::ClientConfig;
-use rustls_pki_types::ServerName;
+use rustls::pki_types::ServerName;
 use support::TestCerts;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
