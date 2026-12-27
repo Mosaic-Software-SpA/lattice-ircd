@@ -284,25 +284,26 @@ impl IntoResponse for ApiError {
     }
 }
 
+fn signer_error_status(code: ErrorCode) -> StatusCode {
+    match code {
+        ErrorCode::BadRequest => StatusCode::BAD_REQUEST,
+        ErrorCode::Conflict => StatusCode::CONFLICT,
+        ErrorCode::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+        ErrorCode::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
 fn from_signer_error(response: SignerResponse) -> ApiError {
     match response {
-        SignerResponse::Error { code, message } => {
-            let status = match code {
-                ErrorCode::BadRequest => StatusCode::BAD_REQUEST,
-                ErrorCode::Conflict => StatusCode::CONFLICT,
-                ErrorCode::RateLimited => StatusCode::TOO_MANY_REQUESTS,
-                ErrorCode::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
-                ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
-            };
-            ApiError {
-                status,
-                message: if code == ErrorCode::Internal {
-                    "the registration service could not complete the request".to_owned()
-                } else {
-                    message
-                },
-            }
-        }
+        SignerResponse::Error { code, message } => ApiError {
+            status: signer_error_status(code),
+            message: if code == ErrorCode::Internal {
+                "the registration service could not complete the request".to_owned()
+            } else {
+                message
+            },
+        },
         _ => ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: "the registration service returned an unexpected response".to_owned(),
@@ -421,6 +422,16 @@ async fn api_config(State(state): State<AppState>) -> Json<ConfigResponse> {
     })
 }
 
+/// The cached health result, unless it is older than [`HEALTH_CACHE`].
+fn fresh_health(
+    cached: Option<(std::time::Instant, bool)>,
+    now: std::time::Instant,
+) -> Option<bool> {
+    cached
+        .filter(|(checked, _)| now.saturating_duration_since(*checked) < HEALTH_CACHE)
+        .map(|(_, healthy)| healthy)
+}
+
 async fn healthz(
     State(state): State<AppState>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
@@ -428,15 +439,13 @@ async fn healthz(
         .health
         .lock()
         .ok()
-        .and_then(|guard| *guard)
-        .filter(|(checked, _)| checked.elapsed() < HEALTH_CACHE)
-        .map(|(_, healthy)| healthy);
+        .and_then(|guard| fresh_health(*guard, std::time::Instant::now()));
     let healthy = match cached {
         Some(healthy) => healthy,
         None => {
             let healthy = matches!(
-                call_signer(&state, SignerRequest::Health).await,
-                Ok(SignerResponse::Healthy)
+                call_signer(&state, SignerRequest::Health {}).await,
+                Ok(SignerResponse::Healthy {})
             );
             if let Ok(mut guard) = state.health.lock() {
                 *guard = Some((std::time::Instant::now(), healthy));
@@ -478,13 +487,13 @@ async fn api_challenge(
     }
 }
 
-async fn api_register(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    connect: ConnectInfo<SocketAddr>,
-    Json(payload): Json<WebRegisterRequest>,
-) -> std::result::Result<Json<IssuedCertificate>, ApiError> {
-    if !state.config.registration_enabled {
+/// Everything about a registration that can be refused without the signer.
+fn check_registration(
+    payload: &WebRegisterRequest,
+    registration_enabled: bool,
+    terms_version: &str,
+) -> std::result::Result<(), ApiError> {
+    if !registration_enabled {
         return Err(ApiError::forbidden("registration is closed"));
     }
     if !payload.website.is_empty() {
@@ -495,7 +504,7 @@ async fn api_register(
             "you must accept the acceptable use policy",
         ));
     }
-    if payload.terms_version != state.config.terms_version {
+    if payload.terms_version != terms_version {
         return Err(ApiError::bad_request(
             "the acceptable use policy has changed; reload the page",
         ));
@@ -508,6 +517,29 @@ async fn api_register(
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
     crate::protocol::parse_signature(&payload.signature)
         .map_err(|_| ApiError::bad_request("signature is invalid"))?;
+    Ok(())
+}
+
+/// Everything about a renewal that can be refused without the signer.
+fn check_renewal(payload: &WebRenewRequest) -> std::result::Result<(), ApiError> {
+    validate_account(&payload.account).map_err(|error| ApiError::bad_request(error.to_string()))?;
+    validate_nonce(&payload.nonce).map_err(|error| ApiError::bad_request(error.to_string()))?;
+    crate::protocol::parse_signature(&payload.signature)
+        .map_err(|_| ApiError::bad_request("signature is invalid"))?;
+    Ok(())
+}
+
+async fn api_register(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    connect: ConnectInfo<SocketAddr>,
+    Json(payload): Json<WebRegisterRequest>,
+) -> std::result::Result<Json<IssuedCertificate>, ApiError> {
+    check_registration(
+        &payload,
+        state.config.registration_enabled,
+        &state.config.terms_version,
+    )?;
 
     let ip = client_ip(&headers, Some(connect.0), state.config.trust_forwarded_for);
     check_rate(&state, ip, "register", (5, 30, 600), 3_600).await?;
@@ -515,7 +547,7 @@ async fn api_register(
 
     match call_signer(&state, payload.signer_request()).await? {
         SignerResponse::Issued { certificate } => {
-            validate_issued(&certificate, &payload.account)?;
+            validate_issued(&certificate, &payload.account, unix_now())?;
             Ok(Json(certificate))
         }
         other => Err(from_signer_error(other)),
@@ -551,15 +583,12 @@ async fn api_renew(
     connect: ConnectInfo<SocketAddr>,
     Json(payload): Json<WebRenewRequest>,
 ) -> std::result::Result<Json<IssuedCertificate>, ApiError> {
-    validate_account(&payload.account).map_err(|error| ApiError::bad_request(error.to_string()))?;
-    validate_nonce(&payload.nonce).map_err(|error| ApiError::bad_request(error.to_string()))?;
-    crate::protocol::parse_signature(&payload.signature)
-        .map_err(|_| ApiError::bad_request("signature is invalid"))?;
+    check_renewal(&payload)?;
     let ip = client_ip(&headers, Some(connect.0), state.config.trust_forwarded_for);
     check_rate(&state, ip, "renew", (30, 100, 1_000), 3_600).await?;
     match call_signer(&state, payload.signer_request()).await? {
         SignerResponse::Issued { certificate } => {
-            validate_issued(&certificate, &payload.account)?;
+            validate_issued(&certificate, &payload.account, unix_now())?;
             Ok(Json(certificate))
         }
         other => Err(from_signer_error(other)),
@@ -569,6 +598,7 @@ async fn api_renew(
 fn validate_issued(
     certificate: &IssuedCertificate,
     account: &str,
+    now: i64,
 ) -> std::result::Result<(), ApiError> {
     if certificate.account != account {
         return Err(ApiError::unavailable());
@@ -587,10 +617,14 @@ fn validate_issued(
     {
         return Err(ApiError::unavailable());
     }
-    if !certificate.fingerprint.starts_with("sha256:") || certificate.fingerprint.len() != 7 + 64 {
+    if !certificate
+        .fingerprint
+        .strip_prefix("sha256:")
+        .is_some_and(|digest| digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
         return Err(ApiError::unavailable());
     }
-    if certificate.expires_at <= unix_now() {
+    if certificate.expires_at <= now {
         return Err(ApiError::unavailable());
     }
     Ok(())
@@ -1104,7 +1138,7 @@ mod tests {
         fn call(&self, _request: SignerRequest) -> Result<SignerResponse> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self.healthy {
-                Ok(SignerResponse::Healthy)
+                Ok(SignerResponse::Healthy {})
             } else {
                 anyhow::bail!("signer is down")
             }
@@ -1266,5 +1300,550 @@ mod tests {
             StatusCode::NOT_FOUND,
             "the API must not remain at the domain root"
         );
+    }
+
+    fn assert_refused<T: std::fmt::Debug>(result: Result<T>, reason: &str, case: &str) {
+        let error = format!("{:#}", result.expect_err(case));
+        assert!(error.contains(reason), "{case}: {error}");
+    }
+
+    /// Serve one connection with `reply` and return the client's result.
+    fn call_with_reply(reply: impl Into<Vec<u8>>) -> Result<SignerResponse> {
+        let reply = reply.into();
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("signer.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // The client sends the terminator in a separate write.
+            let mut request = [0_u8; 16];
+            stream.read_exact(&mut request).unwrap();
+            assert_eq!(&request, b"{\"op\":\"health\"}\n");
+            // The client may hang up on an oversized reply.
+            let _ = stream.write_all(&reply);
+        });
+        let result = UnixSigner::new(socket).call(SignerRequest::Health {});
+        server.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn a_missing_or_dead_signer_socket_is_an_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("signer.sock");
+        let call = || UnixSigner::new(socket.clone()).call(SignerRequest::Health {});
+        assert_refused(call(), "cannot connect to", "missing");
+        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+        assert_refused(call(), "cannot connect to", "stale");
+        std::fs::remove_file(&socket).unwrap();
+        std::fs::write(&socket, "").unwrap();
+        assert_refused(call(), "cannot connect to", "a regular file");
+    }
+
+    #[test]
+    fn a_truncated_malformed_or_oversized_signer_reply_is_an_error() {
+        let parse = "cannot parse the signer response";
+        for (reply, reason) in [
+            (&b""[..], parse),
+            (b"\n", parse),
+            (b"garbage\n", parse),
+            (b"\xff\xfe\n", parse),
+            (b"{\"status\":\"heal", parse),
+            (b"{\"status\":\"ok\"}\n", parse),
+            (b"{\"status\":\"healthy\",\"x\":1}\n", parse),
+            (b"{\"status\":\"healthy\"}{\"status\":\"healthy\"}\n", parse),
+        ] {
+            assert_refused(
+                call_with_reply(reply),
+                reason,
+                &String::from_utf8_lossy(reply),
+            );
+        }
+        assert_refused(
+            call_with_reply(vec![b' '; MAX_SIGNER_RESPONSE + 1]),
+            "signer response is too large",
+            "oversized",
+        );
+        // The terminator is optional when the signer closes the connection.
+        for reply in ["{\"status\":\"healthy\"}\n", "{\"status\":\"healthy\"}"] {
+            assert!(matches!(
+                call_with_reply(reply),
+                Ok(SignerResponse::Healthy {})
+            ));
+        }
+    }
+
+    #[test]
+    fn each_signer_error_maps_to_one_status_and_internal_details_are_hidden() {
+        for (code, status, message) in [
+            (ErrorCode::BadRequest, 400, "detail"),
+            (ErrorCode::Conflict, 409, "detail"),
+            (ErrorCode::RateLimited, 429, "detail"),
+            (ErrorCode::Unavailable, 503, "detail"),
+            (
+                ErrorCode::Internal,
+                500,
+                "the registration service could not complete the request",
+            ),
+        ] {
+            assert_eq!(signer_error_status(code).as_u16(), status);
+            let error = from_signer_error(SignerResponse::Error {
+                code,
+                message: "detail".to_owned(),
+            });
+            assert_eq!(
+                (error.status.as_u16(), error.message.as_str()),
+                (status, message)
+            );
+        }
+        for unexpected in [
+            SignerResponse::Healthy {},
+            challenge_response(),
+            issued("alice"),
+        ] {
+            let error = from_signer_error(unexpected);
+            assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(
+                error.message,
+                "the registration service returned an unexpected response"
+            );
+        }
+    }
+
+    #[test]
+    fn a_forwarded_address_with_a_port_brackets_or_foreign_bytes_is_ignored() {
+        let loopback: SocketAddr = "[::1]:1234".parse().unwrap();
+        for value in [
+            &b"203.0.113.7:4000"[..],
+            b"[2001:db8::1]",
+            b"203.0.113.256",
+            b"203.0.113",
+            b"0xcb.0.113.7",
+            b"\xff\xfe",
+            b"203.0.113.7\xa0",
+            b"unknown",
+            b"for=203.0.113.7",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-forwarded-for", HeaderValue::from_bytes(value).unwrap());
+            assert_eq!(
+                client_ip(&headers, Some(loopback), true),
+                loopback.ip(),
+                "{}",
+                String::from_utf8_lossy(value)
+            );
+        }
+        assert_eq!(
+            client_ip(&HeaderMap::new(), None, true),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+    }
+
+    #[test]
+    fn a_health_result_is_reused_only_while_fresh() {
+        let now = std::time::Instant::now();
+        assert_eq!(fresh_health(None, now), None);
+        for healthy in [true, false] {
+            let cached = Some((now, healthy));
+            assert_eq!(fresh_health(cached, now), Some(healthy));
+            let last = now + HEALTH_CACHE - Duration::from_nanos(1);
+            assert_eq!(fresh_health(cached, last), Some(healthy));
+            assert_eq!(fresh_health(cached, now + HEALTH_CACHE), None);
+        }
+    }
+
+    fn registration_payload() -> WebRegisterRequest {
+        let mut fields = Value::Null;
+        let _ = registration_body(|body| fields = body.clone());
+        serde_json::from_value(fields).unwrap()
+    }
+
+    #[test]
+    fn every_invalid_registration_payload_is_refused_with_its_reason() {
+        type Edit = fn(&mut WebRegisterRequest);
+        let terms = "the acceptable use policy has changed; reload the page";
+        let cases: &[(&str, Edit)] = &[
+            ("the request could not be accepted", |p| {
+                p.website = " ".to_owned();
+            }),
+            ("you must accept the acceptable use policy", |p| {
+                p.accepted_terms = false;
+            }),
+            (terms, |p| p.terms_version.clear()),
+            (terms, |p| p.terms_version.push(' ')),
+            ("account must contain between 1 and 64 characters", |p| {
+                p.account.clear();
+            }),
+            ("account must not start with '.' or '-'", |p| {
+                p.account = "-rf".to_owned();
+            }),
+            ("challenge nonce is invalid", |p| p.nonce.push('a')),
+            ("proof-of-work solution has an invalid length", |p| {
+                p.pow_solution.clear();
+            }),
+            ("proof-of-work solution is not hexadecimal", |p| {
+                p.pow_solution = "\0".to_owned();
+            }),
+            ("public key PEM has an invalid size", |p| p.spki_pem.clear()),
+            ("public key is not an ML-DSA-65 SubjectPublicKeyInfo", |p| {
+                p.spki_pem = "garbage".to_owned()
+            }),
+            ("signature is invalid", |p| p.signature.clear()),
+            ("signature is invalid", |p| p.signature.push('0')),
+        ];
+        check_registration(&registration_payload(), true, "2026-12-07").unwrap();
+        for (message, edit) in cases {
+            let mut payload = registration_payload();
+            edit(&mut payload);
+            let error = check_registration(&payload, true, "2026-12-07").unwrap_err();
+            assert_eq!(
+                (error.status, error.message.as_str()),
+                (StatusCode::BAD_REQUEST, *message)
+            );
+        }
+        let error = check_registration(&registration_payload(), false, "2026-12-07").unwrap_err();
+        assert_eq!(error.status, StatusCode::FORBIDDEN);
+    }
+
+    fn renewal_payload() -> WebRenewRequest {
+        let registration = registration_payload();
+        WebRenewRequest {
+            account: registration.account,
+            nonce: registration.nonce,
+            signature: registration.signature,
+        }
+    }
+
+    #[test]
+    fn every_invalid_renewal_payload_is_refused_with_its_reason() {
+        type Edit = fn(&mut WebRenewRequest);
+        let cases: &[(&str, Edit)] = &[
+            ("account must contain between 1 and 64 characters", |p| {
+                p.account = "a".repeat(65);
+            }),
+            ("challenge nonce is invalid", |p| p.nonce.clear()),
+            ("challenge nonce is invalid", |p| {
+                p.nonce = "A".repeat(64);
+            }),
+            ("signature is invalid", |p| p.signature.clear()),
+            ("signature is invalid", |p| {
+                p.signature = "g".repeat(p.signature.len());
+            }),
+        ];
+        check_renewal(&renewal_payload()).unwrap();
+        for (message, edit) in cases {
+            let mut payload = renewal_payload();
+            edit(&mut payload);
+            let error = check_renewal(&payload).unwrap_err();
+            assert_eq!(
+                (error.status, error.message.as_str()),
+                (StatusCode::BAD_REQUEST, *message)
+            );
+        }
+    }
+
+    #[test]
+    fn a_certificate_answer_with_any_implausible_field_is_never_passed_on() {
+        type Edit = fn(&mut IssuedCertificate);
+        fn padded(length: usize) -> String {
+            let mut text = "-----BEGIN CERTIFICATE-----".to_owned();
+            text.push_str(&" ".repeat(length - text.len()));
+            text
+        }
+        let SignerResponse::Issued { certificate } = issued("alice") else {
+            panic!("not issued")
+        };
+        let expires_at = certificate.expires_at;
+        let edits: &[Edit] = &[
+            |c| c.account.clear(),
+            |c| c.account = "Alice".to_owned(),
+            |c| c.certificate_pem.clear(),
+            |c| c.certificate_pem.insert(0, '\n'),
+            |c| c.certificate_pem = "-----BEGIN PRIVATE KEY-----".to_owned(),
+            |c| c.certificate_pem = padded(MAX_CERTIFICATE_BYTES + 1),
+            |c| c.ca_pem.clear(),
+            |c| c.ca_pem = "ca".to_owned(),
+            |c| c.ca_pem = padded(MAX_CA_BYTES + 1),
+            |c| c.fingerprint.clear(),
+            |c| c.fingerprint = "0".repeat(71),
+            |c| c.fingerprint = format!("SHA256:{}", "0".repeat(64)),
+            |c| c.fingerprint = format!("sha256:{}", "0".repeat(63)),
+            |c| c.fingerprint = format!("sha256:{}", "0".repeat(65)),
+            |c| c.fingerprint = format!("sha256:{}", "g".repeat(64)),
+            |c| c.fingerprint = format!("sha256:{}\n", "0".repeat(63)),
+            |c| c.fingerprint = format!("sha256:{}", "\u{e9}".repeat(32)),
+        ];
+        for (index, edit) in edits.iter().enumerate() {
+            let mut certificate = certificate.clone();
+            edit(&mut certificate);
+            let error = validate_issued(&certificate, "alice", 0).expect_err(&index.to_string());
+            assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+        }
+        for now in [expires_at, i64::MAX] {
+            assert!(validate_issued(&certificate, "alice", now).is_err());
+        }
+        let mut largest = certificate;
+        largest.certificate_pem = padded(MAX_CERTIFICATE_BYTES);
+        largest.ca_pem = padded(MAX_CA_BYTES);
+        validate_issued(&largest, "alice", expires_at - 1).unwrap();
+    }
+
+    #[test]
+    fn a_static_path_that_is_absolute_hidden_climbing_or_oddly_spelled_is_refused() {
+        let long = "a".repeat(513);
+        for path in [
+            "",
+            "/",
+            "/etc/passwd",
+            "..",
+            "a/../b",
+            "a/..",
+            "./a",
+            ".hidden",
+            "a/.hidden",
+            "a\\b",
+            "%2e%2e",
+            "a b",
+            "a\0",
+            "a\r\n",
+            "\u{e9}.js",
+            long.as_str(),
+        ] {
+            assert!(safe_relative_path(path).is_none(), "{path:?}");
+        }
+        for path in ["a", "pkg/app.js", "a..b", &"a".repeat(512)] {
+            assert!(safe_relative_path(path).is_some(), "{path:?}");
+        }
+        for byte in 0_u8..=255 {
+            let character = char::from(byte);
+            let accepted =
+                character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_' | '/');
+            assert_eq!(
+                safe_relative_path(&format!("a{character}b")).is_some(),
+                accepted,
+                "{character:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_missing_or_oddly_cased_extension_is_served_as_opaque_bytes() {
+        for path in ["", "a", "a.", ".html", "a.HTML", "a.php", "a.html.bak"] {
+            assert_eq!(
+                content_type(Path::new(path)),
+                "application/octet-stream",
+                "{path}"
+            );
+        }
+        assert_eq!(
+            content_type(Path::new("a.html")),
+            "text/html; charset=utf-8"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_app_is_not_built_with_a_shared_static_directory_or_an_unusable_database() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let build =
+            |config| build_app(config, Arc::new(MockSigner::new(challenge_response()))).map(drop);
+        build(config(directory.path())).unwrap();
+
+        let mut public_bind = config(directory.path());
+        public_bind.bind = "0.0.0.0:80".to_owned();
+        assert_refused(build(public_bind), "must be loopback", "a public bind");
+
+        let mut corrupt = config(directory.path());
+        corrupt.database = directory.path().join("corrupt.db");
+        std::fs::write(&corrupt.database, "not a database ".repeat(100)).unwrap();
+        assert_refused(build(corrupt), "not a database", "a corrupt database");
+
+        let shared = directory.path().join("static");
+        std::fs::create_dir(&shared).unwrap();
+        for mode in [0o775, 0o757] {
+            std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(mode)).unwrap();
+            let mut config = config(directory.path());
+            config.static_dir = Some(shared.clone());
+            assert_refused(build(config), "group/world writable", "a shared directory");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_service_does_not_start_on_an_address_in_use() {
+        let directory = tempfile::tempdir().unwrap();
+        let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = config(directory.path());
+        config.bind = taken.local_addr().unwrap().to_string();
+        assert_refused(serve(config).await, "cannot bind the web service", "in use");
+    }
+
+    async fn post(app: &Router, path: &str, content_type: &str, body: Body) -> Response {
+        app.clone()
+            .oneshot(
+                Request::post(path)
+                    .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
+                    .header(header::CONTENT_TYPE, content_type)
+                    .body(body)
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    const API: [&str; 4] = [
+        "/register/api/challenge",
+        "/register/api/register",
+        "/register/api/renew/challenge",
+        "/register/api/renew",
+    ];
+
+    #[tokio::test]
+    async fn requests_that_are_not_the_expected_json_never_reach_the_signer() {
+        let directory = tempfile::tempdir().unwrap();
+        let signer = MockSigner::new(challenge_response());
+        let calls = Arc::clone(&signer.calls);
+        let app = build_app(config(directory.path()), Arc::new(signer)).unwrap();
+        let json = "application/json";
+        let oversized = format!("{{\"account\":\"{}\"}}", "a".repeat(32_768));
+        for path in API {
+            for (kind, body, status) in [
+                (json, "", 400),
+                (json, "{", 400),
+                (json, "{\"account\":\"\\ud800\"}", 400),
+                (json, "[]", 422),
+                (json, "{}", 422),
+                (json, "{\"account\":1}", 422),
+                (json, "{\"account\":\"alice\",\"admin\":true}", 422),
+                (json, oversized.as_str(), 413),
+                ("text/plain", "{\"account\":\"alice\"}", 415),
+            ] {
+                let response = post(&app, path, kind, Body::from(body.to_owned())).await;
+                assert_eq!(
+                    response.status().as_u16(),
+                    status,
+                    "{path} {kind} {body:.40}"
+                );
+            }
+            let response = app
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED, "{path}");
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    fn valid_body(path: &str) -> Body {
+        match path {
+            "/register/api/register" => registration_body(|_| {}),
+            "/register/api/renew" => Body::from(serde_json::to_string(&renewal_payload()).unwrap()),
+            _ => Body::from("{\"account\":\"alice\"}"),
+        }
+    }
+
+    struct PanickingSigner;
+
+    impl SignerApi for PanickingSigner {
+        fn call(&self, _request: SignerRequest) -> Result<SignerResponse> {
+            panic!("the signer client crashed")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failing_or_confused_signer_is_reported_without_details() {
+        let unreachable = CountingSigner {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            healthy: false,
+        };
+        let signers: [(Arc<dyn SignerApi>, u16); 3] = [
+            (Arc::new(unreachable), 503),
+            (Arc::new(PanickingSigner), 503),
+            (Arc::new(MockSigner::new(SignerResponse::Healthy {})), 500),
+        ];
+        for (signer, status) in signers {
+            let directory = tempfile::tempdir().unwrap();
+            let app = build_app(config(directory.path()), signer).unwrap();
+            for path in API {
+                let response = post(&app, path, "application/json", valid_body(path)).await;
+                assert_eq!(response.status().as_u16(), status, "{path}");
+                let error = body_json(response).await["error"].to_string();
+                assert!(error.contains("the registration service"), "{error}");
+                assert!(!error.contains("down"), "{error}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_caller_over_the_limit_or_a_broken_limiter_never_reaches_the_signer() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config(directory.path());
+        let database = config.database.clone();
+        let signer = MockSigner::new(issued("alice"));
+        let calls = Arc::clone(&signer.calls);
+        let app = build_app(config, Arc::new(signer)).unwrap();
+        let path = "/register/api/register";
+        for attempt in 0..6 {
+            let response = post(&app, path, "application/json", valid_body(path)).await;
+            let expected = if attempt < 5 { 200 } else { 429 };
+            assert_eq!(response.status().as_u16(), expected, "attempt {attempt}");
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 5);
+
+        rusqlite::Connection::open(database)
+            .unwrap()
+            .execute_batch("DROP TABLE limits;")
+            .unwrap();
+        for path in API {
+            let response = post(&app, path, "application/json", valid_body(path)).await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 5);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn static_files_that_are_missing_oversized_or_outside_the_root_are_not_found() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("static");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::set_permissions(&root, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let secret = directory.path().join("secret.txt");
+        std::fs::write(&secret, "secret").unwrap();
+        std::os::unix::fs::symlink(&secret, root.join("link.txt")).unwrap();
+        std::os::unix::fs::symlink("missing", root.join("dangling.txt")).unwrap();
+        for (name, size) in [
+            ("largest.txt", MAX_STATIC_BYTES),
+            ("oversized.txt", MAX_STATIC_BYTES + 1),
+        ] {
+            let file = std::fs::File::create(root.join(name)).unwrap();
+            file.set_len(size).unwrap();
+        }
+        let mut config = config(directory.path());
+        config.static_dir = Some(root);
+        let app = build_app(config, Arc::new(MockSigner::new(challenge_response()))).unwrap();
+        for (name, status) in [
+            ("largest.txt", 200),
+            ("oversized.txt", 404),
+            ("link.txt", 404),
+            ("dangling.txt", 404),
+            ("missing.txt", 404),
+            ("sub", 404),
+            ("largest.txt/child", 404),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/register/{name}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), status, "{name}");
+        }
     }
 }

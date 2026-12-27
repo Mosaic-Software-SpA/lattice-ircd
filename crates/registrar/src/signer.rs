@@ -75,6 +75,37 @@ impl std::fmt::Display for SignerError {
     }
 }
 
+/// Whether a stored challenge may still be spent on this account and purpose.
+fn challenge_is_usable(challenge: &Challenge, account: &str, purpose: Purpose, now: i64) -> bool {
+    !challenge.consumed
+        && challenge.purpose == purpose
+        && challenge.account == account
+        && challenge.expires_at > now
+}
+
+/// Whether the client waited the minimum time before answering a challenge.
+fn challenge_is_old_enough(created_at: i64, min_age_seconds: i64, now: i64) -> bool {
+    now >= created_at.saturating_add(min_age_seconds)
+}
+
+/// Whether a certificate may be renewed: it is inside its renewal window, or
+/// the minimum interval since the last issuance has passed.
+fn renewal_is_due(
+    not_after: i64,
+    renewed_at: i64,
+    now: i64,
+    renew_before_days: i64,
+    min_interval_days: i64,
+) -> bool {
+    not_after.saturating_sub(now) <= renew_before_days.saturating_mul(86_400)
+        || now.saturating_sub(renewed_at) >= min_interval_days.saturating_mul(86_400)
+}
+
+/// Whether the retention purge is due again.
+fn purge_is_due(last: i64, now: i64) -> bool {
+    now.saturating_sub(last) >= PURGE_INTERVAL_S
+}
+
 /// The signer core.
 pub struct Signer {
     config: SignerConfig,
@@ -186,8 +217,8 @@ impl Signer {
                 self.renew(&request)
                     .map(|certificate| SignerResponse::Issued { certificate })
             }
-            SignerRequest::Health => match self.db.stats() {
-                Ok(_) => Ok(SignerResponse::Healthy),
+            SignerRequest::Health {} => match self.db.stats() {
+                Ok(_) => Ok(SignerResponse::Healthy {}),
                 Err(error) => Err(SignerError::internal(error)),
             },
         };
@@ -268,7 +299,11 @@ impl Signer {
 
         let challenge = self.load_challenge(&request.nonce, &request.account, Purpose::Register)?;
         let now = unix_now();
-        if now < challenge.created_at + self.config.min_challenge_age_seconds {
+        if !challenge_is_old_enough(
+            challenge.created_at,
+            self.config.min_challenge_age_seconds,
+            now,
+        ) {
             return Err(SignerError::bad_request("challenge is too new"));
         }
         let valid = challenge::verify(
@@ -363,9 +398,13 @@ impl Signer {
             .map_err(|_| SignerError::bad_request("possession proof is invalid"))?;
 
         let now = unix_now();
-        let within_window = account.cert_not_after - now <= self.config.renew_before_days * 86_400;
-        let interval = self.config.min_renew_interval_days * 86_400;
-        if !within_window && now - account.renewed_at < interval {
+        if !renewal_is_due(
+            account.cert_not_after,
+            account.renewed_at,
+            now,
+            self.config.renew_before_days,
+            self.config.min_renew_interval_days,
+        ) {
             return Err(SignerError::rate_limited(
                 "the certificate is not due for renewal",
             ));
@@ -406,12 +445,7 @@ impl Signer {
             .challenge(nonce)
             .map_err(SignerError::internal)?
             .ok_or_else(|| SignerError::bad_request("challenge is no longer valid"))?;
-        let now = unix_now();
-        if challenge.consumed
-            || challenge.purpose != purpose
-            || challenge.account != account
-            || challenge.expires_at <= now
-        {
+        if !challenge_is_usable(&challenge, account, purpose, unix_now()) {
             return Err(SignerError::bad_request("challenge is no longer valid"));
         }
         Ok(challenge)
@@ -424,7 +458,7 @@ impl Signer {
         use std::sync::atomic::Ordering;
 
         let last = self.last_purge.load(Ordering::Acquire);
-        if now.saturating_sub(last) < PURGE_INTERVAL_S
+        if !purge_is_due(last, now)
             || self
                 .last_purge
                 .compare_exchange(last, now, Ordering::AcqRel, Ordering::Acquire)
@@ -583,6 +617,25 @@ fn public_key_from_account(account: &Account) -> Result<PublicKey> {
     Ok(public_key)
 }
 
+/// The text to append so that `existing` lists every fingerprint, or `None`
+/// when it already does. An unterminated last line is ended first.
+fn revocation_block(existing: &str, fingerprints: &[String]) -> Option<String> {
+    let mut block = String::new();
+    for fingerprint in fingerprints {
+        if !existing.lines().any(|line| line.trim() == fingerprint) {
+            block.push_str(fingerprint);
+            block.push('\n');
+        }
+    }
+    if block.is_empty() {
+        return None;
+    }
+    if !existing.is_empty() && !existing.ends_with('\n') {
+        block.insert(0, '\n');
+    }
+    Some(block)
+}
+
 /// Append the fingerprints that the revocation file does not already list.
 fn append_revocations(path: &Path, fingerprints: &[String]) -> Result<()> {
     use std::io::Write as _;
@@ -594,17 +647,9 @@ fn append_revocations(path: &Path, fingerprints: &[String]) -> Result<()> {
             return Err(error).with_context(|| format!("cannot read {}", path.display()));
         }
     };
-    let missing: Vec<&String> = fingerprints
-        .iter()
-        .filter(|fingerprint| {
-            !existing
-                .lines()
-                .any(|line| line.trim() == fingerprint.as_str())
-        })
-        .collect();
-    if missing.is_empty() {
+    let Some(block) = revocation_block(&existing, fingerprints) else {
         return Ok(());
-    }
+    };
 
     let mut options = fs::OpenOptions::new();
     options.create(true).append(true);
@@ -616,14 +661,6 @@ fn append_revocations(path: &Path, fingerprints: &[String]) -> Result<()> {
     let mut file = options
         .open(path)
         .with_context(|| format!("cannot open {}", path.display()))?;
-    let mut block = String::new();
-    if !existing.is_empty() && !existing.ends_with('\n') {
-        block.push('\n');
-    }
-    for fingerprint in missing {
-        block.push_str(fingerprint);
-        block.push('\n');
-    }
     file.write_all(block.as_bytes())
         .with_context(|| format!("cannot update {}", path.display()))?;
     file.sync_all()
@@ -1310,5 +1347,767 @@ mod tests {
             .filter(|response| matches!(response, SignerResponse::Issued { .. }))
             .count();
         assert_eq!(issued, 1);
+    }
+
+    fn assert_refused<T: std::fmt::Debug>(result: Result<T>, reason: &str, case: &str) {
+        let error = format!("{:#}", result.expect_err(case));
+        assert!(error.contains(reason), "{case}: {error}");
+    }
+
+    fn assert_error(response: &SignerResponse, code: ErrorCode, message: &str, case: &str) {
+        match response {
+            SignerResponse::Error {
+                code: actual,
+                message: text,
+            } => assert_eq!((*actual, text.as_str()), (code, message), "{case}"),
+            other => panic!("{case}: {other:?}"),
+        }
+    }
+
+    fn sql(signer: &Signer, statement: &str) {
+        rusqlite::Connection::open(&signer.config.database)
+            .unwrap()
+            .execute_batch(statement)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_challenge_that_is_consumed_expired_or_bound_elsewhere_is_unusable() {
+        let valid = Challenge {
+            nonce: "n".to_owned(),
+            account: "alice".to_owned(),
+            purpose: Purpose::Register,
+            difficulty: 8,
+            created_at: 100,
+            expires_at: 200,
+            consumed: false,
+        };
+        let usable = |challenge: &Challenge, account, purpose, now| {
+            challenge_is_usable(challenge, account, purpose, now)
+        };
+        assert!(usable(&valid, "alice", Purpose::Register, 199));
+        for (account, purpose, now) in [
+            ("alice", Purpose::Register, 200),
+            ("alice", Purpose::Register, i64::MAX),
+            ("alice", Purpose::Renew, 199),
+            ("Alice", Purpose::Register, 199),
+            ("", Purpose::Register, 199),
+        ] {
+            assert!(!usable(&valid, account, purpose, now), "{account} {now}");
+        }
+        let consumed = Challenge {
+            consumed: true,
+            ..valid
+        };
+        assert!(!usable(&consumed, "alice", Purpose::Register, 199));
+    }
+
+    #[test]
+    fn a_challenge_answered_before_its_minimum_age_is_too_new() {
+        for (created_at, min_age, now, accepted) in [
+            (100, 2, 101, false),
+            (100, 2, 102, true),
+            (100, 0, 100, true),
+            // The clock went backwards.
+            (100, 0, 99, false),
+            (i64::MAX, 2, i64::MAX - 1, false),
+            (i64::MIN, 2, i64::MIN, false),
+        ] {
+            assert_eq!(
+                challenge_is_old_enough(created_at, min_age, now),
+                accepted,
+                "{created_at} {min_age} {now}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_renewal_is_due_only_in_the_window_or_after_the_interval() {
+        const DAY: i64 = 86_400;
+        let now = 1_000 * DAY;
+        for (not_after, renewed_at, now, due) in [
+            // Exactly at, and one second outside, the ten-day window.
+            (now + 10 * DAY, now, now, true),
+            (now + 10 * DAY + 1, now, now, false),
+            // Exactly at, and one second before, the seven-day interval.
+            (now + 20 * DAY, now - 7 * DAY, now, true),
+            (now + 20 * DAY, now - 7 * DAY + 1, now, false),
+            (now - 1, now, now, true),
+            // A last renewal in the future does not count as long ago.
+            (now + 20 * DAY, now + DAY, now, false),
+            (i64::MAX, i64::MAX, i64::MIN, false),
+            (i64::MIN, i64::MIN, i64::MAX, true),
+        ] {
+            assert_eq!(
+                renewal_is_due(not_after, renewed_at, now, 10, 7),
+                due,
+                "{not_after} {renewed_at} {now}"
+            );
+        }
+        assert!(!renewal_is_due(i64::MAX, 0, 0, 1, i64::MAX));
+    }
+
+    #[test]
+    fn the_retention_purge_is_not_due_early_or_when_the_clock_goes_back() {
+        for (last, now, due) in [
+            (i64::MIN, 0, true),
+            (0, PURGE_INTERVAL_S - 1, false),
+            (0, PURGE_INTERVAL_S, true),
+            (1_000_000, 0, false),
+            (i64::MAX, i64::MIN, false),
+        ] {
+            assert_eq!(purge_is_due(last, now), due, "{last} {now}");
+        }
+    }
+
+    #[test]
+    fn only_missing_fingerprints_are_added_to_a_revocation_list() {
+        let fingerprints = [fingerprint(1), fingerprint(2)];
+        let [one, two] = &fingerprints;
+        for (existing, expected) in [
+            (String::new(), Some(format!("{one}\n{two}\n"))),
+            (format!("{one}\r\n  {two}\n"), None),
+            // An unterminated line must not swallow the next fingerprint.
+            (one.clone(), Some(format!("\n{two}\n"))),
+            // A commented-out or truncated entry denylists nothing.
+            (format!("#{one}\n{two}\n"), Some(format!("{one}\n"))),
+            (format!("{}\n{two}\n", &one[..70]), Some(format!("{one}\n"))),
+        ] {
+            assert_eq!(
+                revocation_block(&existing, &fingerprints),
+                expected,
+                "{existing:?}"
+            );
+        }
+        assert_eq!(revocation_block("", &[]), None);
+    }
+
+    #[test]
+    fn a_revocation_file_that_is_not_text_or_has_no_directory_is_an_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("revoked.txt");
+        fs::write(&path, [0xff, 0xfe]).unwrap();
+        assert_refused(
+            append_revocations(&path, &[fingerprint(1)]),
+            "cannot read",
+            "not UTF-8",
+        );
+        assert_eq!(fs::read(&path).unwrap(), [0xff, 0xfe]);
+        assert_refused(
+            append_revocations(&directory.path().join("no/file"), &[fingerprint(1)]),
+            "cannot open",
+            "no directory",
+        );
+    }
+
+    #[test]
+    fn stored_key_material_that_is_damaged_is_never_used() {
+        for length in [0, 1951, 1953] {
+            assert_refused(
+                public_key_from_raw(&vec![7; length]),
+                "wrong length",
+                &length.to_string(),
+            );
+        }
+        let public = public_key_from_raw(&[7; 1952]).unwrap();
+        let mut account = Account {
+            name: "alice".to_owned(),
+            public_key: public.raw.clone(),
+            spki_sha256: public.spki_sha256.clone(),
+            cert_fingerprint: String::new(),
+            cert_not_after: 0,
+            status: "active".to_owned(),
+            source: "portal".to_owned(),
+            created_at: 0,
+            renewed_at: 0,
+        };
+        public_key_from_account(&account).unwrap();
+        account.spki_sha256 = String::new();
+        assert_refused(
+            public_key_from_account(&account),
+            "hash is inconsistent",
+            "no hash",
+        );
+        account.spki_sha256 = public.spki_sha256;
+        account.public_key[0] ^= 1;
+        assert_refused(
+            public_key_from_account(&account),
+            "hash is inconsistent",
+            "another key",
+        );
+    }
+
+    #[test]
+    fn every_invalid_challenge_request_is_refused_with_its_reason() {
+        let directory = tempfile::tempdir().unwrap();
+        let signer =
+            Signer::open_with_issuer(config(directory.path()), Arc::new(FakeIssuer)).unwrap();
+        signer
+            .db
+            .insert_pending("pending", &[1], "h", unix_now())
+            .unwrap();
+        let unavailable = (ErrorCode::Conflict, "that account name is unavailable");
+        let unknown = (ErrorCode::BadRequest, "unknown account");
+        let length = (
+            ErrorCode::BadRequest,
+            "account must contain between 1 and 64 characters",
+        );
+        let long = "a".repeat(65);
+        for (account, purpose, (code, message)) in [
+            ("", Purpose::Register, length),
+            ("", Purpose::Renew, length),
+            (long.as_str(), Purpose::Renew, length),
+            ("ADMIN", Purpose::Register, unavailable),
+            ("pending", Purpose::Register, unavailable),
+            ("PENDING", Purpose::Register, unavailable),
+            ("pending", Purpose::Renew, unknown),
+            ("nobody", Purpose::Renew, unknown),
+            // Reserved names can be renewed, but only once imported.
+            ("admin", Purpose::Renew, unknown),
+        ] {
+            let response = signer.handle(SignerRequest::Challenge {
+                account: account.to_owned(),
+                purpose,
+            });
+            assert_error(&response, code, message, account);
+        }
+    }
+
+    #[test]
+    fn every_invalid_registration_field_is_refused_before_the_challenge_is_spent() {
+        let directory = tempfile::tempdir().unwrap();
+        let signer =
+            Signer::open_with_issuer(config(directory.path()), Arc::new(FakeIssuer)).unwrap();
+        let (valid, _public, _key) = register_request(directory.path(), &signer);
+        let (other, _public, _key) = register_request_for("bob", 9, directory.path(), &signer);
+        type Edit<'a> = &'a dyn Fn(&mut RegisterRequest);
+        let gone = "challenge is no longer valid";
+        let proof = "possession proof is invalid";
+        let cases: &[(&str, Edit<'_>)] = &[
+            ("account must contain between 1 and 64 characters", &|r| {
+                r.account.clear();
+            }),
+            ("challenge nonce is invalid", &|r| r.nonce.clear()),
+            (gone, &|r| r.nonce = "0".repeat(64)),
+            (gone, &|r| r.nonce.clone_from(&other.nonce)),
+            (gone, &|r| r.account = "carol".to_owned()),
+            ("proof-of-work solution has an invalid length", &|r| {
+                r.pow_solution.clear();
+            }),
+            ("proof-of-work solution is not hexadecimal", &|r| {
+                r.pow_solution = "xyz".to_owned();
+            }),
+            ("public key PEM has an invalid size", &|r| {
+                r.spki_pem.clear()
+            }),
+            (
+                "public key is not an ML-DSA-65 SubjectPublicKeyInfo",
+                &|r| r.spki_pem = "garbage".to_owned(),
+            ),
+            ("signature is invalid", &|r| r.signature.clear()),
+            ("signature is invalid", &|r| {
+                r.signature = "f".repeat(protocol::SIGNATURE_HEX_LEN);
+            }),
+            (proof, &|r| r.signature.clone_from(&other.signature)),
+            (proof, &|r| r.spki_pem.clone_from(&other.spki_pem)),
+        ];
+        for (index, (message, edit)) in cases.iter().enumerate() {
+            let mut request = valid.clone();
+            edit(&mut request);
+            assert_error(
+                &signer.handle(SignerRequest::register(&request)),
+                ErrorCode::BadRequest,
+                message,
+                &format!("case {index}"),
+            );
+        }
+        let mut reserved = valid.clone();
+        reserved.account = "Root".to_owned();
+        assert_error(
+            &signer.handle(SignerRequest::register(&reserved)),
+            ErrorCode::Conflict,
+            "that account name is unavailable",
+            "reserved",
+        );
+        // None of the refusals spent the challenge or reserved the name.
+        assert!(matches!(
+            signer.handle(SignerRequest::register(&valid)),
+            SignerResponse::Issued { .. }
+        ));
+    }
+
+    #[test]
+    fn a_registration_answered_too_early_too_late_or_after_the_name_was_taken_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config(directory.path());
+        config.min_challenge_age_seconds = 10;
+        let signer = Signer::open_with_issuer(config, Arc::new(FakeIssuer)).unwrap();
+        let (request, _public, _key) = register_request(directory.path(), &signer);
+        let register = || signer.handle(SignerRequest::register(&request));
+        assert_error(
+            &register(),
+            ErrorCode::BadRequest,
+            "challenge is too new",
+            "early",
+        );
+        sql(
+            &signer,
+            "UPDATE challenges SET created_at = 9223372036854775807;",
+        );
+        assert_error(
+            &register(),
+            ErrorCode::BadRequest,
+            "challenge is too new",
+            "a damaged creation time",
+        );
+        sql(
+            &signer,
+            "UPDATE challenges SET created_at = 0, difficulty = 29;",
+        );
+        assert_error(
+            &register(),
+            ErrorCode::Internal,
+            "the signer could not complete the request",
+            "a damaged difficulty",
+        );
+        sql(
+            &signer,
+            "UPDATE challenges SET difficulty = 8, expires_at = 1;",
+        );
+        assert_error(
+            &register(),
+            ErrorCode::BadRequest,
+            "challenge is no longer valid",
+            "late",
+        );
+        sql(
+            &signer,
+            "UPDATE challenges SET expires_at = 9223372036854775807;",
+        );
+        signer
+            .db
+            .insert_pending("ALICE", &[1], "h", unix_now())
+            .unwrap();
+        assert_error(
+            &register(),
+            ErrorCode::Conflict,
+            "that account name is unavailable",
+            "taken in another case",
+        );
+    }
+
+    struct FailingIssuer;
+
+    impl CertificateIssuer for FailingIssuer {
+        fn issue(&self, _: &str, _: &PublicKey, _: u32) -> Result<IssuedCertificate> {
+            bail!("secret path /etc/ca")
+        }
+    }
+
+    struct PanickingIssuer;
+
+    impl CertificateIssuer for PanickingIssuer {
+        fn issue(&self, _: &str, _: &PublicKey, _: u32) -> Result<IssuedCertificate> {
+            panic!("the issuer crashed")
+        }
+    }
+
+    #[test]
+    fn a_failed_issuance_frees_the_name_and_hides_the_cause() {
+        let directory = tempfile::tempdir().unwrap();
+        let signer =
+            Signer::open_with_issuer(config(directory.path()), Arc::new(FailingIssuer)).unwrap();
+        let (request, _public, _key) = register_request(directory.path(), &signer);
+        assert_error(
+            &signer.handle(SignerRequest::register(&request)),
+            ErrorCode::Internal,
+            "the signer could not complete the request",
+            "issuance failed",
+        );
+        assert!(!signer.db.name_taken("alice").unwrap());
+        assert_error(
+            &signer.handle(SignerRequest::register(&request)),
+            ErrorCode::BadRequest,
+            "challenge is no longer valid",
+            "the challenge is spent",
+        );
+    }
+
+    #[test]
+    fn a_crash_during_issuance_stops_further_issuance_with_an_internal_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let signer = Arc::new(
+            Signer::open_with_issuer(config(directory.path()), Arc::new(PanickingIssuer)).unwrap(),
+        );
+        let (request, _public, _key) = register_request(directory.path(), &signer);
+        let (second, _public, _key) = register_request_for("bob", 9, directory.path(), &signer);
+        let crashing = Arc::clone(&signer);
+        std::thread::spawn(move || crashing.handle(SignerRequest::register(&request)))
+            .join()
+            .unwrap_err();
+        assert_error(
+            &signer.handle(SignerRequest::register(&second)),
+            ErrorCode::Internal,
+            "the signer could not complete the request",
+            "poisoned",
+        );
+        assert_refused(signer.revoke("alice"), "lock is poisoned", "revoke");
+    }
+
+    #[test]
+    fn every_invalid_renewal_field_is_refused_before_the_challenge_is_spent() {
+        let directory = tempfile::tempdir().unwrap();
+        let (signer, key) = registered(
+            directory.path(),
+            config(directory.path()),
+            SequenceIssuer::new(1),
+        );
+        signer
+            .db
+            .insert_pending("pending", &[1], "h", unix_now())
+            .unwrap();
+        let (registration, _public, _key) =
+            register_request_for("bob", 9, directory.path(), &signer);
+        let SignerRequest::Renew {
+            account,
+            nonce,
+            signature,
+        } = renew_request(&signer, &key)
+        else {
+            panic!("not a renewal")
+        };
+        let gone = "challenge is no longer valid";
+        let unknown = "unknown account";
+        let zeros = "0".repeat(64);
+        let wrong_purpose = registration.nonce.as_str();
+        for (account, nonce, signature, message) in [
+            (
+                "",
+                nonce.as_str(),
+                signature.as_str(),
+                "account must contain between 1 and 64 characters",
+            ),
+            (&account, "", &signature, "challenge nonce is invalid"),
+            (&account, &nonce, "", "signature is invalid"),
+            (&account, &nonce, &signature[2..], "signature is invalid"),
+            ("nobody", &nonce, &signature, unknown),
+            ("pending", &nonce, &signature, unknown),
+            ("ALICE", &nonce, &signature, unknown),
+            (&account, &zeros, &signature, gone),
+            (&account, wrong_purpose, &signature, gone),
+            (
+                &account,
+                &nonce,
+                &registration.signature,
+                "possession proof is invalid",
+            ),
+        ] {
+            let response = signer.handle(SignerRequest::Renew {
+                account: account.to_owned(),
+                nonce: nonce.to_owned(),
+                signature: signature.to_owned(),
+            });
+            assert_error(&response, ErrorCode::BadRequest, message, account);
+        }
+        let valid = SignerRequest::Renew {
+            account,
+            nonce,
+            signature,
+        };
+        assert!(matches!(
+            signer.handle(valid.clone()),
+            SignerResponse::Issued { .. }
+        ));
+        assert_error(
+            &signer.handle(valid),
+            ErrorCode::BadRequest,
+            gone,
+            "a replay",
+        );
+    }
+
+    #[test]
+    fn a_renewal_with_an_expired_challenge_revoked_account_or_damaged_key_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        for (damage, code, message) in [
+            (
+                "UPDATE challenges SET expires_at = 1;",
+                ErrorCode::BadRequest,
+                "challenge is no longer valid",
+            ),
+            (
+                "UPDATE accounts SET status = 'revoked';",
+                ErrorCode::BadRequest,
+                "unknown account",
+            ),
+            (
+                "UPDATE accounts SET public_key = x'00';",
+                ErrorCode::BadRequest,
+                "possession proof is invalid",
+            ),
+            (
+                "UPDATE accounts SET spki_sha256 = 'other';",
+                ErrorCode::Internal,
+                "the signer could not complete the request",
+            ),
+        ] {
+            let directory = tempfile::tempdir_in(directory.path()).unwrap();
+            let (signer, key) = registered(
+                directory.path(),
+                config(directory.path()),
+                SequenceIssuer::new(9),
+            );
+            let request = renew_request(&signer, &key);
+            sql(&signer, damage);
+            assert_error(&signer.handle(request), code, message, damage);
+        }
+    }
+
+    #[test]
+    fn a_database_that_lost_its_tables_is_an_internal_error_without_details() {
+        let directory = tempfile::tempdir().unwrap();
+        let signer =
+            Signer::open_with_issuer(config(directory.path()), Arc::new(FakeIssuer)).unwrap();
+        let (request, _public, _key) = register_request(directory.path(), &signer);
+        assert!(matches!(
+            signer.handle(SignerRequest::Health {}),
+            SignerResponse::Healthy {}
+        ));
+        sql(&signer, "DROP TABLE accounts; DROP TABLE challenges;");
+        for request in [
+            SignerRequest::Health {},
+            SignerRequest::register(&request),
+            SignerRequest::Challenge {
+                account: "alice".to_owned(),
+                purpose: Purpose::Register,
+            },
+            SignerRequest::Challenge {
+                account: "alice".to_owned(),
+                purpose: Purpose::Renew,
+            },
+        ] {
+            let case = format!("{request:?}");
+            assert_error(
+                &signer.handle(request),
+                ErrorCode::Internal,
+                "the signer could not complete the request",
+                &case,
+            );
+        }
+        assert!(signer.list().is_err());
+        assert!(signer.stats().is_err());
+        assert!(signer.revoke("alice").is_err());
+    }
+
+    #[test]
+    fn a_full_challenge_store_is_reported_as_temporary() {
+        let directory = tempfile::tempdir().unwrap();
+        let signer =
+            Signer::open_with_issuer(config(directory.path()), Arc::new(FakeIssuer)).unwrap();
+        sql(
+            &signer,
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20001) \
+             INSERT INTO challenges SELECT 'n' || i, 'a' || i, 'renew', 8, 1, 9223372036854775807, NULL FROM n;",
+        );
+        assert_error(
+            &signer.handle(SignerRequest::Challenge {
+                account: "alice".to_owned(),
+                purpose: Purpose::Register,
+            }),
+            ErrorCode::Unavailable,
+            "the challenge store is busy",
+            "full",
+        );
+    }
+
+    #[test]
+    fn a_signer_does_not_open_with_unsafe_settings_or_a_corrupt_database() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut unsafe_settings = config(directory.path());
+        unsafe_settings.pow_difficulty = 0;
+        let mut corrupt = config(directory.path());
+        corrupt.database = directory.path().join("corrupt.db");
+        fs::write(&corrupt.database, "not a database ".repeat(100)).unwrap();
+        for (config, reason) in [
+            (unsafe_settings, "pow_difficulty must"),
+            (corrupt, "not a database"),
+        ] {
+            assert_refused(Signer::open(config.clone()), reason, "open");
+            assert_refused(
+                Signer::open_with_issuer(config, Arc::new(FakeIssuer)),
+                reason,
+                "open_with_issuer",
+            );
+        }
+        Signer::open(config(directory.path())).unwrap();
+    }
+
+    #[test]
+    fn a_pending_registration_cannot_be_revoked() {
+        let directory = tempfile::tempdir().unwrap();
+        let signer =
+            Signer::open_with_issuer(config(directory.path()), Arc::new(FakeIssuer)).unwrap();
+        signer.db.insert_pending("alice", &[1], "h", 1).unwrap();
+        for name in ["alice", "", "nobody"] {
+            assert_refused(signer.revoke(name), "no account named", name);
+        }
+    }
+
+    #[test]
+    fn an_import_of_a_bad_name_or_a_file_that_is_no_matching_certificate_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let signer =
+            Signer::open_with_issuer(config(directory.path()), Arc::new(FakeIssuer)).unwrap();
+        let certificate = directory.path().join("cert.pem");
+        let import = |name: &str| signer.import_account(name, &certificate);
+        assert_refused(import("../admin"), "account may only contain", "bad name");
+        assert_refused(import("admin"), "cannot read", "a missing file");
+        for (text, reason) in [
+            ("", "invalid certificate PEM"),
+            ("garbage", "invalid certificate PEM"),
+            (
+                "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n",
+                "invalid certificate:",
+            ),
+        ] {
+            fs::write(&certificate, text).unwrap();
+            assert_refused(import("admin"), reason, text);
+        }
+        for (subject, reason) in [
+            ("/O=admin", "certificate has no common name"),
+            ("/CN=Admin", "common name Admin does not match admin"),
+            // An Ed25519 key is not an ML-DSA-65 key.
+            ("/CN=admin", "wrong length"),
+        ] {
+            let output = std::process::Command::new("openssl")
+                .args([
+                    "req", "-x509", "-newkey", "ed25519", "-nodes", "-subj", subject,
+                ])
+                .arg("-keyout")
+                .arg(directory.path().join("key.pem"))
+                .arg("-out")
+                .arg(&certificate)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert_refused(import("admin"), reason, subject);
+        }
+        assert!(signer.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_socket_path_that_is_unsafe_or_in_use_is_refused_but_a_stale_socket_is_replaced() {
+        use std::os::unix::net::UnixListener as StdListener;
+
+        let directory = tempfile::tempdir().unwrap();
+        let real = directory.path().join("run");
+        fs::create_dir(&real).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let file = real.join("file");
+        fs::write(&file, "keep").unwrap();
+        for (path, reason) in [
+            (directory.path().join("missing/s"), "cannot inspect"),
+            (link.join("s"), "must be a real directory"),
+            (file.join("s"), "must be a real directory"),
+            (file.clone(), "is not a Unix socket"),
+        ] {
+            assert_refused(prepare_socket(&path), reason, &path.display().to_string());
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), "keep");
+
+        let socket = real.join("s");
+        prepare_socket(&socket).unwrap();
+        let listener = StdListener::bind(&socket).unwrap();
+        assert_refused(prepare_socket(&socket), "already listening", "in use");
+        drop(listener);
+        assert!(socket.exists());
+        prepare_socket(&socket).unwrap();
+        assert!(!socket.exists());
+
+        for mode in [0o775, 0o757] {
+            fs::set_permissions(&real, fs::Permissions::from_mode(mode)).unwrap();
+            assert_refused(prepare_socket(&socket), "group/world writable", "shared");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_server_does_not_start_on_an_unusable_socket_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config(directory.path());
+        config.socket = directory.path().join("missing/signer.sock");
+        assert_refused(serve(config.clone()).await, "cannot inspect", "no parent");
+        // Longer than a Unix socket address can hold.
+        config.socket = directory.path().join("s".repeat(200));
+        assert_refused(serve(config).await, "cannot bind", "too long");
+    }
+
+    async fn read_sent(bytes: Vec<u8>) -> Result<Vec<u8>> {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let writer = tokio::spawn(async move {
+            let _ = client.write_all(&bytes).await;
+        });
+        let result = read_request(&mut server).await;
+        drop(server);
+        writer.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn an_empty_or_oversized_request_is_refused_while_reading() {
+        assert_refused(
+            read_sent(Vec::new()).await,
+            "empty signer request",
+            "closed early",
+        );
+        assert_refused(
+            read_sent(vec![b'a'; MAX_REQUEST_BYTES + 1]).await,
+            "too large",
+            "one byte too large",
+        );
+        let largest = read_sent(vec![b'a'; MAX_REQUEST_BYTES]).await.unwrap();
+        assert_eq!(largest.len(), MAX_REQUEST_BYTES);
+    }
+
+    #[tokio::test]
+    async fn a_connection_with_a_malformed_request_is_closed_without_a_reply() {
+        let directory = tempfile::tempdir().unwrap();
+        let signer = Arc::new(
+            Signer::open_with_issuer(config(directory.path()), Arc::new(FakeIssuer)).unwrap(),
+        );
+        let exchange = |request: &'static [u8]| {
+            let signer = Arc::clone(&signer);
+            async move {
+                let (mut client, server) = UnixStream::pair().unwrap();
+                client.write_all(request).await.unwrap();
+                client.shutdown().await.unwrap();
+                let result = handle_connection(server, signer).await;
+                let mut reply = String::new();
+                client.read_to_string(&mut reply).await.unwrap();
+                (result, reply)
+            }
+        };
+        for request in [
+            &b"\n"[..],
+            b"garbage\n",
+            b"\xff\xfe\n",
+            b"\0\n",
+            b"{\"op\":\"health\"",
+            b"{\"op\":\"revoke\",\"account\":\"alice\"}\n",
+            b"{\"op\":\"health\"}{\"op\":\"health\"}\n",
+            b"{\"op\":\"challenge\",\"account\":\"a\",\"purpose\":\"renew\",\"x\":1}\n",
+        ] {
+            let (result, reply) = exchange(request).await;
+            assert_refused(
+                result,
+                "cannot parse the signer request",
+                &String::from_utf8_lossy(request),
+            );
+            assert_eq!(reply, "");
+        }
+        let (result, reply) = exchange(b"{\"op\":\"health\"}\n").await;
+        result.unwrap();
+        assert_eq!(reply, "{\"status\":\"healthy\"}\n");
     }
 }

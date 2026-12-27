@@ -110,3 +110,54 @@ async fn main() -> Result<()> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use clap::error::ErrorKind;
+
+    use super::*;
+
+    #[test]
+    fn command_lines_with_missing_unknown_or_repeated_arguments_are_refused() {
+        use ErrorKind::{
+            ArgumentConflict, DisplayHelpOnMissingArgumentOrSubcommand, InvalidSubcommand,
+            MissingRequiredArgument, UnknownArgument,
+        };
+        for (line, kind) in [
+            ("", DisplayHelpOnMissingArgumentOrSubcommand),
+            ("serve", MissingRequiredArgument),
+            ("--config", ErrorKind::InvalidValue),
+            ("--config a issue", InvalidSubcommand),
+            ("--config a revoke", MissingRequiredArgument),
+            (
+                "--config a import-account --name b",
+                MissingRequiredArgument,
+            ),
+            (
+                "--config a import-account --cert b",
+                MissingRequiredArgument,
+            ),
+            ("--config a list extra", UnknownArgument),
+            ("--config a stats --json", UnknownArgument),
+            ("--config a --config b list", ArgumentConflict),
+        ] {
+            let arguments = ["lattice-signer"]
+                .into_iter()
+                .chain(line.split_whitespace());
+            let error = Cli::try_parse_from(arguments).unwrap_err();
+            assert_eq!(error.kind(), kind, "{line}");
+        }
+        for line in [
+            "--config a serve",
+            "--config a revoke --name b",
+            "--config a import-account --name b --cert c",
+        ] {
+            let arguments = ["lattice-signer"]
+                .into_iter()
+                .chain(line.split_whitespace());
+            assert!(Cli::try_parse_from(arguments).is_ok(), "{line}");
+        }
+    }
+}

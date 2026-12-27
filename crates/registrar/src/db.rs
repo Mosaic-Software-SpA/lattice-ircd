@@ -72,6 +72,23 @@ fn name_taken(connection: &Connection, account: &str) -> Result<bool> {
         .context("cannot check the account name")
 }
 
+/// Stored form of a challenge purpose.
+fn purpose_name(purpose: Purpose) -> &'static str {
+    match purpose {
+        Purpose::Register => "register",
+        Purpose::Renew => "renew",
+    }
+}
+
+/// Inverse of [`purpose_name`]; `None` for a value this binary never stores.
+fn parse_purpose(name: &str) -> Option<Purpose> {
+    match name {
+        "register" => Some(Purpose::Register),
+        "renew" => Some(Purpose::Renew),
+        _ => None,
+    }
+}
+
 /// Outstanding challenges kept per account and purpose.
 const MAX_OUTSTANDING_CHALLENGES: i64 = 5;
 
@@ -256,7 +273,7 @@ impl SignerDb {
         let recent: i64 = transaction
             .query_row(
                 "SELECT COUNT(*) FROM accounts WHERE created_at >= ?1",
-                params![now - 86_400],
+                params![now.saturating_sub(86_400)],
                 |row| row.get(0),
             )
             .context("cannot count recent accounts")?;
@@ -409,10 +426,7 @@ impl SignerDb {
         // Challenges need no proof of identity, so a cap that refused new
         // ones would let anyone lock an account out of renewal. Instead the
         // oldest outstanding challenges of the same purpose give way.
-        let purpose = match challenge.purpose {
-            Purpose::Register => "register",
-            Purpose::Renew => "renew",
-        };
+        let purpose = purpose_name(challenge.purpose);
         connection
             .execute(
                 "DELETE FROM challenges WHERE nonce IN (\
@@ -462,11 +476,13 @@ impl SignerDb {
                     Ok(Challenge {
                         nonce: row.get(0)?,
                         account: row.get(1)?,
-                        purpose: if purpose == "register" {
-                            Purpose::Register
-                        } else {
-                            Purpose::Renew
-                        },
+                        purpose: parse_purpose(&purpose).ok_or_else(|| {
+                            rusqlite::Error::InvalidColumnType(
+                                2,
+                                "purpose".to_owned(),
+                                rusqlite::types::Type::Text,
+                            )
+                        })?,
                         difficulty: row.get(3)?,
                         created_at: row.get(4)?,
                         expires_at: row.get(5)?,
@@ -1053,5 +1069,297 @@ mod tests {
         let (_directory, db) = database();
         challenge_at(&db, "same", Purpose::Renew, 100).unwrap();
         assert!(challenge_at(&db, "same", Purpose::Renew, 101).is_err());
+    }
+
+    fn assert_refused<T: std::fmt::Debug>(result: Result<T>, reason: &str) {
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains(reason), "{reason}: {error}");
+    }
+
+    #[test]
+    fn only_stored_purposes_are_recognised() {
+        for purpose in [Purpose::Register, Purpose::Renew] {
+            assert_eq!(parse_purpose(purpose_name(purpose)), Some(purpose));
+        }
+        for name in ["", "Register", "renew ", "revoke", "renew\0"] {
+            assert_eq!(parse_purpose(name), None, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_database_that_is_a_directory_corrupt_or_under_a_file_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let folder = directory.path().join("folder.db");
+        fs::create_dir(&folder).unwrap();
+        assert_refused(SignerDb::open(&folder), "cannot open");
+        let garbage = directory.path().join("garbage.db");
+        fs::write(&garbage, "not a database ".repeat(100)).unwrap();
+        assert_refused(SignerDb::open(&garbage), "not a database");
+        assert_refused(
+            SignerDb::open(&garbage.join("signer.db")),
+            "must be a directory",
+        );
+    }
+
+    #[test]
+    fn a_database_whose_tables_have_other_columns_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("signer.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE accounts (other TEXT);")
+            .unwrap();
+        assert_refused(
+            SignerDb::open(&path),
+            "cannot initialize the signer database",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_directory_must_be_a_real_directory_and_becomes_owner_only() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let directory = tempfile::tempdir().unwrap();
+        let real = directory.path().join("a/b");
+        ensure_private_directory(&real).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o777)).unwrap();
+        ensure_private_directory(&real).unwrap();
+        let mode = fs::metadata(&real).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+
+        let file = directory.path().join("file");
+        fs::write(&file, "").unwrap();
+        let link = directory.path().join("link");
+        symlink(&real, &link).unwrap();
+        let dangling = directory.path().join("dangling");
+        symlink(directory.path().join("missing"), &dangling).unwrap();
+        for (path, reason) in [
+            (file.as_path(), "must be a directory"),
+            (&link, "must be a directory"),
+            (&dangling, "cannot create"),
+            (&file.join("child"), "cannot create"),
+            (Path::new(""), "cannot restrict"),
+            (Path::new("nul\0byte"), "cannot create"),
+        ] {
+            assert_refused(ensure_private_directory(path), reason);
+        }
+    }
+
+    #[test]
+    fn every_operation_reports_a_database_that_lost_its_tables() {
+        type Operation = fn(&SignerDb) -> Result<()>;
+        let operations: &[(&str, Operation)] = &[
+            ("cannot reserve the account name", |db| {
+                db.insert_pending("a", &[1], "h", 1).map(drop)
+            }),
+            ("cannot check the account name", |db| {
+                db.name_taken("a").map(drop)
+            }),
+            ("cannot count recent accounts", |db| {
+                db.reserve_pending("a", &[1], "h", 1, 10).map(drop)
+            }),
+            ("cannot activate the account", |db| {
+                db.activate("a", "f", 1, 1)
+            }),
+            ("cannot record the renewed certificate", |db| {
+                db.update_certificate("a", "f", 1, 1)
+            }),
+            ("cannot roll back the pending account", |db| {
+                db.remove_pending("a")
+            }),
+            ("cannot read the account", |db| db.account("a").map(drop)),
+            ("cannot expire old challenges", |db| {
+                challenge_at(db, "n", Purpose::Renew, 1)
+            }),
+            ("cannot read the challenge", |db| {
+                db.challenge("n").map(drop)
+            }),
+            ("cannot consume the challenge", |db| {
+                db.consume_challenge("n", 1).map(drop)
+            }),
+            ("cannot count recent accounts", |db| {
+                db.accounts_created_since(1).map(drop)
+            }),
+            ("cannot prepare the certificate history", |db| {
+                db.unexpired_fingerprints("a", 1).map(drop)
+            }),
+            ("cannot purge expired accounts", |db| {
+                db.purge_expired(1).map(drop)
+            }),
+            ("cannot revoke the account", |db| db.revoke("a").map(drop)),
+            ("cannot record the issued certificate", |db| {
+                db.import_account("a", &[1], "h", "f", 1, 1)
+            }),
+            ("cannot prepare the account list", |db| db.list().map(drop)),
+            ("cannot count active accounts", |db| db.stats().map(drop)),
+        ];
+        let (_directory, db) = database();
+        db.connect()
+            .unwrap()
+            .execute_batch("DROP TABLE accounts; DROP TABLE challenges; DROP TABLE certificates;")
+            .unwrap();
+        for (reason, operation) in operations {
+            assert_refused(operation(&db), reason);
+        }
+    }
+
+    #[test]
+    fn a_stored_challenge_with_impossible_values_is_an_error_not_a_guess() {
+        for damage in [
+            "purpose = 'revoke'",
+            "purpose = ''",
+            "difficulty = 256",
+            "difficulty = -1",
+            "difficulty = 'hard'",
+            "expires_at = 'never'",
+        ] {
+            let (_directory, db) = database();
+            challenge(&db, "nonce", Purpose::Register);
+            assert!(db.challenge("nonce").unwrap().is_some());
+            db.connect()
+                .unwrap()
+                .execute_batch(&format!(
+                    "PRAGMA ignore_check_constraints = ON; UPDATE challenges SET {damage};"
+                ))
+                .unwrap();
+            assert_refused(db.challenge("nonce"), "cannot read the challenge");
+        }
+    }
+
+    #[test]
+    fn a_stored_account_with_a_mistyped_column_is_an_error() {
+        let (_directory, db) = database();
+        portal_account(&db, "alice", 1_000);
+        db.connect()
+            .unwrap()
+            .execute_batch("UPDATE accounts SET cert_not_after = 'never';")
+            .unwrap();
+        assert_refused(db.account("alice"), "cannot read the account");
+        assert_refused(db.list(), "cannot read an account");
+    }
+
+    #[test]
+    fn unknown_nonces_and_accounts_are_absent_rather_than_matched_loosely() {
+        let (_directory, db) = database();
+        challenge(&db, "nonce", Purpose::Register);
+        for nonce in ["", "NONCE", "nonc", "nonce ", "nonce\0", "%", "' OR 1=1 --"] {
+            assert!(db.challenge(nonce).unwrap().is_none(), "{nonce:?}");
+            assert!(!db.consume_challenge(nonce, 1).unwrap(), "{nonce:?}");
+        }
+        portal_account(&db, "alice", 1_000);
+        for name in ["", "alic", "alice ", "al%", "' OR 1=1 --"] {
+            assert!(db.account(name).unwrap().is_none(), "{name:?}");
+            assert!(!db.name_taken(name).unwrap(), "{name:?}");
+            assert_refused(db.revoke(name), "no account named");
+        }
+        assert!(db.challenge("nonce").unwrap().is_some());
+        assert_eq!(db.account("alice").unwrap().unwrap().status, "active");
+    }
+
+    #[test]
+    fn a_certificate_is_only_recorded_for_an_account_in_the_expected_state() {
+        let (_directory, db) = database();
+        portal_account(&db, "active", 1_000);
+        portal_account(&db, "revoked", 1_000);
+        db.revoke("revoked").unwrap();
+        db.insert_pending("pending", &[1], "h", 1).unwrap();
+        for name in ["unknown", "active", "revoked"] {
+            assert_refused(
+                db.activate(name, "new", 5_000, 2),
+                "disappeared before activation",
+            );
+        }
+        for name in ["unknown", "pending", "revoked"] {
+            assert_refused(
+                db.update_certificate(name, "new", 5_000, 2),
+                "no longer active",
+            );
+        }
+        // A refused update must not leave a certificate record behind.
+        for name in ["unknown", "active", "revoked", "pending"] {
+            assert!(
+                !db.unexpired_fingerprints(name, 0)
+                    .unwrap()
+                    .contains(&"new".to_owned()),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn rolling_back_a_registration_never_removes_an_issued_account() {
+        let (_directory, db) = database();
+        portal_account(&db, "active", 1_000);
+        portal_account(&db, "revoked", 1_000);
+        db.revoke("revoked").unwrap();
+        db.insert_pending("pending", &[1], "h", 1).unwrap();
+        for name in ["active", "revoked", "pending", "unknown"] {
+            db.remove_pending(name).unwrap();
+        }
+        assert!(db.account("active").unwrap().is_some());
+        assert!(db.account("revoked").unwrap().is_some());
+        assert!(db.account("pending").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_zero_negative_or_reached_daily_cap_reserves_nothing() {
+        let (_directory, db) = database();
+        for cap in [0, -1, i64::MIN] {
+            assert_eq!(
+                db.reserve_pending("alice", &[1], "h", 1, cap).unwrap(),
+                ReserveOutcome::CapReached
+            );
+        }
+        assert!(!db.name_taken("alice").unwrap());
+        assert_eq!(
+            db.reserve_pending("alice", &[1], "h", 1, 1).unwrap(),
+            ReserveOutcome::Reserved
+        );
+        assert_eq!(
+            db.reserve_pending("bob", &[1], "h", 1, 1).unwrap(),
+            ReserveOutcome::CapReached
+        );
+    }
+
+    #[test]
+    fn extreme_timestamps_neither_overflow_nor_delete_live_accounts() {
+        for now in [i64::MIN, -1, 0] {
+            let (_directory, db) = database();
+            portal_account(&db, "alice", 1_000);
+            assert_eq!(
+                db.reserve_pending("bob", &[1], "h", now, 10).unwrap(),
+                ReserveOutcome::Reserved
+            );
+            assert_eq!(db.purge_expired(now).unwrap(), Purged::default(), "{now}");
+            assert_eq!(db.unexpired_fingerprints("alice", now).unwrap().len(), 1);
+        }
+        let (_directory, db) = database();
+        portal_account(&db, "forever", i64::MAX);
+        assert_eq!(db.purge_expired(i64::MAX).unwrap(), Purged::default());
+        assert_eq!(db.accounts_created_since(i64::MAX).unwrap(), 0);
+        assert_eq!(
+            db.unexpired_fingerprints("forever", i64::MAX)
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_full_challenge_store_refuses_more_until_old_challenges_expire() {
+        let (_directory, db) = database();
+        db.connect()
+            .unwrap()
+            .execute_batch(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20001) \
+                 INSERT INTO challenges SELECT 'n' || i, 'a' || i, 'renew', 8, 100, 700, NULL FROM n;",
+            )
+            .unwrap();
+        assert_refused(
+            challenge_at(&db, "late", Purpose::Renew, 699),
+            "the challenge store is full",
+        );
+        challenge_at(&db, "late", Purpose::Renew, 700).unwrap();
     }
 }

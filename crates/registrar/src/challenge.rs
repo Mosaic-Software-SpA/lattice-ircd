@@ -114,4 +114,66 @@ mod tests {
         assert_ne!(first, second);
         assert!(first.chars().all(|c| c.is_ascii_hexdigit()));
     }
+
+    #[test]
+    fn every_malformed_solution_or_unsupported_difficulty_is_refused_with_its_reason() {
+        let nonce = "a".repeat(64);
+        let long = "a".repeat(33);
+        let cases = [
+            ("", 8, "invalid length"),
+            (long.as_str(), 8, "invalid length"),
+            ("g", 8, "not hexadecimal"),
+            ("0x1", 8, "not hexadecimal"),
+            (" 1", 8, "not hexadecimal"),
+            ("-1", 8, "not hexadecimal"),
+            ("1\0", 8, "not hexadecimal"),
+            ("1\r\n", 8, "not hexadecimal"),
+            ("\u{e9}", 8, "not hexadecimal"),
+            ("\u{ff11}", 8, "not hexadecimal"),
+            ("1", MAX_DIFFICULTY + 1, "difficulty is unsupported"),
+            ("1", u8::MAX, "difficulty is unsupported"),
+        ];
+        for (solution, difficulty, reason) in cases {
+            let error = verify("alice", &nonce, solution, difficulty).unwrap_err();
+            assert!(
+                error.to_string().contains(reason),
+                "{solution:?} at {difficulty}: {error}"
+            );
+        }
+        assert!(verify("alice", &nonce, &"a".repeat(32), 0).unwrap());
+        assert!(verify("alice", &nonce, "1", MAX_DIFFICULTY).is_ok());
+    }
+
+    #[test]
+    fn a_solution_with_too_little_work_is_refused() {
+        let nonce = "a".repeat(64);
+        let solution = solve("alice", &nonce, 8).unwrap();
+        let bits = leading_zero_bits(&pow_digest("alice", &nonce, &solution));
+        let exact = u8::try_from(bits).unwrap();
+        assert!(verify("alice", &nonce, &solution, exact).unwrap());
+        assert!(!verify("alice", &nonce, &solution, exact + 1).unwrap());
+    }
+
+    #[test]
+    fn a_solution_is_worthless_for_another_account_or_nonce() {
+        let nonce = "a".repeat(64);
+        let solution = solve("alice", &nonce, 12).unwrap();
+        assert!(verify("alice", &nonce, &solution, 12).unwrap());
+        assert!(!verify("Alice", &nonce, &solution, 12).unwrap());
+        assert!(!verify("alice", &"b".repeat(64), &solution, 12).unwrap());
+    }
+
+    #[test]
+    fn the_solver_refuses_an_unsupported_difficulty_instead_of_searching_forever() {
+        for difficulty in [MAX_DIFFICULTY + 1, u8::MAX] {
+            let error = solve("alice", "nonce", difficulty).unwrap_err();
+            assert!(error.to_string().contains("difficulty is unsupported"));
+        }
+    }
+
+    #[test]
+    fn an_empty_or_all_zero_digest_has_a_defined_bit_count() {
+        assert_eq!(leading_zero_bits(&[]), 0);
+        assert_eq!(leading_zero_bits(&[0; 32]), 256);
+    }
 }
