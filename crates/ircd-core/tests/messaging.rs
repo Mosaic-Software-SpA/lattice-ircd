@@ -102,9 +102,14 @@ fn channel_messages_reach_members_but_not_the_sender() {
 
     server.send(1, "PRIVMSG #room :hello room");
     let lines = server.all_lines();
-    assert!(lines.iter().any(
-        |(conn, line)| (*conn == 2 || *conn == 3) && line.contains("PRIVMSG #room :hello room")
-    ));
+    for member in [2, 3] {
+        assert!(
+            lines
+                .iter()
+                .any(|(conn, line)| *conn == member && line.contains("PRIVMSG #room :hello room")),
+            "member {member} did not receive the message: {lines:?}"
+        );
+    }
     assert!(!lines.iter().any(|(conn, _)| *conn == 1));
 }
 

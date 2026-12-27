@@ -13,7 +13,9 @@ use zeroize::Zeroizing;
 use crate::casemap;
 use crate::config::{Config, ConfigError};
 use crate::flood::FloodBucket;
+use crate::limit;
 use crate::message::{Command, Message};
+use crate::numeric;
 use crate::proto::ChannelKind;
 
 /// Identifier for one accepted connection.
@@ -52,6 +54,8 @@ pub enum CloseReason {
     AuthenticationFailed,
     /// A new session presented the same client-certificate fingerprint.
     SessionReplaced,
+    /// The client certificate was added to the revocation list.
+    CertificateRevoked,
     /// The client sent QUIT.
     ClientQuit,
     /// An operator removed the user with KILL.
@@ -72,6 +76,7 @@ impl CloseReason {
             Self::SendQueueOverflow => "send queue overflow",
             Self::AuthenticationFailed => "authentication failed",
             Self::SessionReplaced => "session replaced",
+            Self::CertificateRevoked => "certificate revoked",
             Self::ClientQuit => "client quit",
             Self::Killed => "killed",
             Self::TransportClosed => "transport closed",
@@ -111,6 +116,20 @@ pub enum UnavailableKind {
     /// A channel name held after a split.
     Channel,
 }
+
+/// Failed OPER attempts for one connection identity.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct OperAttempts {
+    /// Consecutive failures.
+    pub(crate) failures: u32,
+    /// Time of the most recent failure.
+    pub(crate) last_failure: u64,
+    /// Attempts are refused until this time.
+    pub(crate) blocked_until: u64,
+}
+
+/// Origin shown for activity on anonymous (+a) channels (RFC 2811 §4.2.1).
+pub(crate) const ANONYMOUS_PREFIX: &[u8] = b"anonymous!anonymous@anonymous.";
 
 /// One unavailable-name reservation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,6 +176,9 @@ pub struct ConnectionState {
     pub close_reason: Option<CloseReason>,
     /// Flood-control bucket.
     pub flood: FloodBucket,
+    /// When the transport was accepted. The registration deadline counts
+    /// from here, so sending lines cannot postpone it.
+    pub connected_at: u64,
 }
 
 impl fmt::Debug for ConnectionState {
@@ -341,6 +363,23 @@ pub struct ChannelModes {
 }
 
 impl ChannelModes {
+    /// Whether outsiders must not learn that the channel exists.
+    #[must_use]
+    pub fn hides_channel(&self) -> bool {
+        self.secret || self.private
+    }
+
+    /// The numeric for a command from someone who is not a member: a hidden
+    /// channel answers exactly like one that does not exist.
+    #[must_use]
+    pub(crate) fn outsider_refusal(&self) -> u16 {
+        if self.hides_channel() {
+            crate::numeric::ERR_NOSUCHCHANNEL
+        } else {
+            crate::numeric::ERR_NOTONCHANNEL
+        }
+    }
+
     /// Render set flags in canonical order.
     #[must_use]
     pub fn as_str(&self) -> String {
@@ -490,8 +529,7 @@ pub struct ServerState {
     pub(crate) next_user_id: UserId,
     pub(crate) outbox: Vec<Outbound>,
     pub(crate) actions: Vec<Action>,
-    pub(crate) oper_backoff: HashMap<String, u64>,
-    pub(crate) oper_failures: HashMap<String, u32>,
+    pub(crate) oper_attempts: HashMap<String, OperAttempts>,
     pub(crate) closed: VecDeque<ClosedConnection>,
 }
 
@@ -531,8 +569,7 @@ impl ServerState {
             next_user_id: 1,
             outbox: Vec::new(),
             actions: Vec::new(),
-            oper_backoff: HashMap::new(),
-            oper_failures: HashMap::new(),
+            oper_attempts: HashMap::new(),
             closed: VecDeque::new(),
         })
     }
@@ -614,6 +651,24 @@ impl ServerState {
         self.channels.len()
     }
 
+    /// Number of distinct nicknames with WHOWAS history.
+    #[must_use]
+    pub fn history_nick_count(&self) -> usize {
+        self.nick_history.len()
+    }
+
+    /// Number of name reservations currently held.
+    #[must_use]
+    pub fn unavailable_count(&self) -> usize {
+        self.unavailable.len()
+    }
+
+    /// Number of identities with recorded OPER failures.
+    #[must_use]
+    pub fn oper_attempt_count(&self) -> usize {
+        self.oper_attempts.len()
+    }
+
     /// Reserve a name in the unavailable table.
     pub fn reserve_unavailable(&mut self, name: &str, kind: UnavailableKind, until: u64) {
         self.unavailable
@@ -688,6 +743,7 @@ impl ServerState {
                     self.config.flood.burst,
                     now,
                 ),
+                connected_at: now,
             },
         );
         Ok(())
@@ -703,9 +759,8 @@ impl ServerState {
         if denied {
             return true;
         }
-        if self.config.access.allow.is_empty() {
-            return false;
-        }
+        // An empty list admits nobody. Validation refuses it at load time;
+        // this keeps the check fail-closed if it is ever reached.
         !self
             .config
             .access
@@ -758,6 +813,42 @@ impl ServerState {
         }
     }
 
+    /// Announce something `actor` did on a channel to its members.
+    ///
+    /// On an anonymous (+a) channel the other members see the fixed anonymous
+    /// origin instead of the actor's `nick!user@host`; the actor always sees
+    /// its own identity so that its client can track its own state.
+    pub(crate) fn send_channel_event(
+        &mut self,
+        channel: &str,
+        actor: &User,
+        command: &str,
+        params: Vec<Vec<u8>>,
+    ) {
+        let Some(state) = self.channels.get(channel) else {
+            return;
+        };
+        let anonymous = state.modes.anonymous;
+        let recipients: Vec<UserId> = state.members.keys().copied().collect();
+        let named = Message::with_prefix(
+            actor.prefix().into_bytes(),
+            Command::Named(command.to_owned()),
+            params.clone(),
+        );
+        let masked = Message::with_prefix(
+            ANONYMOUS_PREFIX.to_vec(),
+            Command::Named(command.to_owned()),
+            params,
+        );
+        for recipient in recipients {
+            if anonymous && recipient != actor.id {
+                self.send_to_user(recipient, &masked);
+            } else {
+                self.send_to_user(recipient, &named);
+            }
+        }
+    }
+
     /// Queue a message for everyone sharing a channel with `user`.
     pub fn send_to_common_channels(&mut self, user: UserId, message: &Message, include_self: bool) {
         let Some(state_user) = self.users.get(&user) else {
@@ -769,6 +860,11 @@ impl ServerState {
         }
         for channel_name in &state_user.channels {
             if let Some(channel) = self.channels.get(channel_name) {
+                if channel.modes.anonymous {
+                    // Members of an anonymous channel never learn who else
+                    // is on it, so they are told nothing about this user.
+                    continue;
+                }
                 for member in channel.members.keys() {
                     if let Some(member_user) = self.users.get(member) {
                         conns.insert(member_user.conn);
@@ -791,7 +887,11 @@ impl ServerState {
             .map_or_else(|| b"*".to_vec(), |user| user.nick.clone().into_bytes());
         let mut all_params = Vec::with_capacity(params.len() + 1);
         all_params.push(target);
+        let text = numeric::standard_text(code)
+            .filter(|(context, _)| *context == params.len())
+            .map(|(_, text)| text.as_bytes().to_vec());
         all_params.extend(params);
+        all_params.extend(text);
         let message = Message::with_prefix(
             self.config.server.name.clone().into_bytes(),
             Command::Numeric(code),
@@ -864,6 +964,31 @@ impl ServerState {
         self.disconnect(conn, now, reason);
     }
 
+    /// Disconnect every connection whose client certificate is in `revoked`.
+    ///
+    /// Revocation is otherwise only checked when a connection is accepted, so
+    /// the runtime calls this after reloading the revocation list. Returns the
+    /// number of connections closed.
+    pub fn disconnect_revoked(&mut self, revoked: &[[u8; 32]], now: u64) -> usize {
+        let targets: Vec<ConnId> = self
+            .connections
+            .iter()
+            .filter(|(_, connection)| {
+                connection
+                    .fingerprint
+                    .is_some_and(|fingerprint| revoked.contains(&fingerprint))
+            })
+            .map(|(conn, _)| *conn)
+            .collect();
+        let reason = "Client certificate revoked";
+        for conn in &targets {
+            self.raw_error(*conn, reason);
+            self.request_close(*conn, CloseReason::CertificateRevoked);
+            self.disconnect(*conn, now, reason);
+        }
+        targets.len()
+    }
+
     /// Remove a connection and, if registered, announce QUIT to its channels.
     pub fn disconnect(&mut self, conn: ConnId, now: u64, reason: &str) {
         let Some(connection) = self.connections.remove(&conn) else {
@@ -886,28 +1011,45 @@ impl ServerState {
         self.users_by_nick.remove(&user.nick_folded);
 
         let channels: Vec<String> = user.channels.iter().cloned().collect();
+        // One QUIT per recipient, however many channels are shared. Members
+        // of anonymous channels get an unattributed PART instead.
+        let mut quit_recipients: HashSet<ConnId> = HashSet::new();
         for channel_name in &channels {
-            let anonymous = self
-                .channels
-                .get(channel_name)
-                .is_some_and(|channel| channel.modes.anonymous);
-            let message = if anonymous {
-                Message::with_prefix(
-                    user.prefix().into_bytes(),
-                    Command::Named("PART".to_owned()),
-                    vec![
-                        channel_name.clone().into_bytes(),
-                        reason.as_bytes().to_vec(),
-                    ],
-                )
-            } else {
-                Message::with_prefix(
-                    user.prefix().into_bytes(),
-                    Command::Named("QUIT".to_owned()),
-                    vec![reason.as_bytes().to_vec()],
-                )
+            let Some(channel) = self.channels.get(channel_name) else {
+                continue;
             };
-            self.send_to_channel(channel_name, &message, Some(user_id));
+            let others: Vec<UserId> = channel
+                .members
+                .keys()
+                .filter(|member| **member != user_id)
+                .copied()
+                .collect();
+            if channel.modes.anonymous {
+                let part = Message::with_prefix(
+                    ANONYMOUS_PREFIX.to_vec(),
+                    Command::Named("PART".to_owned()),
+                    vec![channel.name.clone().into_bytes()],
+                );
+                for member in others {
+                    self.send_to_user(member, &part);
+                }
+            } else {
+                quit_recipients.extend(
+                    others
+                        .iter()
+                        .filter_map(|member| self.users.get(member).map(|member| member.conn)),
+                );
+            }
+        }
+        let quit = Message::with_prefix(
+            user.prefix().into_bytes(),
+            Command::Named("QUIT".to_owned()),
+            vec![reason.as_bytes().to_vec()],
+        );
+        for recipient in quit_recipients {
+            self.send_to_conn(recipient, &quit);
+        }
+        for channel_name in &channels {
             if let Some(channel) = self.channels.get_mut(channel_name) {
                 channel.members.remove(&user_id);
                 channel.invited.remove(&user_id);
@@ -933,12 +1075,35 @@ impl ServerState {
             realname: user.realname.clone(),
             left_at: now,
         };
-        let history = self
-            .nick_history
-            .entry(user.nick_folded.clone())
-            .or_default();
+        self.record_history(user.nick_folded.clone(), entry);
+    }
+
+    /// Record one WHOWAS entry, keeping the history bounded both per nickname
+    /// and in the number of nicknames remembered.
+    pub(crate) fn record_history(&mut self, folded: String, entry: NickHistoryEntry) {
+        let history = self.nick_history.entry(folded).or_default();
         history.push_front(entry);
-        history.truncate(10);
+        history.truncate(limit::MAX_HISTORY_PER_NICK);
+        while self.nick_history.len() > limit::MAX_HISTORY_NICKS {
+            let oldest = self
+                .nick_history
+                .iter()
+                .min_by_key(|(_, entries)| entries.front().map_or(0, |entry| entry.left_at))
+                .map(|(nick, _)| nick.clone());
+            let Some(oldest) = oldest else {
+                break;
+            };
+            self.nick_history.remove(&oldest);
+        }
+    }
+
+    /// Drop expired name reservations and stale OPER failure records.
+    fn prune_expired(&mut self, now: u64) {
+        self.unavailable.retain(|_, entry| entry.until > now);
+        self.oper_attempts.retain(|_, attempts| {
+            attempts.blocked_until > now
+                || now.saturating_sub(attempts.last_failure) < limit::OPER_FAILURE_RETENTION_S
+        });
     }
 
     /// Whether a user is banned from a channel (and not excepted).
@@ -948,14 +1113,14 @@ impl ServerState {
         let banned = channel
             .bans
             .iter()
-            .any(|entry| crate::mask::matches(entry.mask.as_bytes(), mask.as_bytes()));
+            .any(|entry| crate::mask::matches_folded(entry.mask.as_bytes(), mask.as_bytes()));
         if !banned {
             return false;
         }
         !channel
             .excepts
             .iter()
-            .any(|entry| crate::mask::matches(entry.mask.as_bytes(), mask.as_bytes()))
+            .any(|entry| crate::mask::matches_folded(entry.mask.as_bytes(), mask.as_bytes()))
     }
 
     /// Whether a user matches a channel's invite masks.
@@ -965,7 +1130,7 @@ impl ServerState {
         channel
             .invite_masks
             .iter()
-            .any(|entry| crate::mask::matches(entry.mask.as_bytes(), mask.as_bytes()))
+            .any(|entry| crate::mask::matches_folded(entry.mask.as_bytes(), mask.as_bytes()))
     }
 
     /// Channel membership, if any.
@@ -1013,6 +1178,7 @@ impl ServerState {
     /// for registration or ping timeouts. The runtime calls this from its
     /// periodic tick and flushes the outbox afterwards.
     pub fn sweep_connections(&mut self, now: u64) {
+        self.prune_expired(now);
         let registration_timeout = self.config.limits.registration_timeout_s;
         let ping_interval = self.config.limits.ping_interval_s;
         let ping_timeout = self.config.limits.ping_timeout_s;
@@ -1028,7 +1194,7 @@ impl ServerState {
             }
             match connection.phase {
                 ConnectionPhase::Unregistered => {
-                    if now.saturating_sub(connection.last_activity) >= registration_timeout {
+                    if now.saturating_sub(connection.connected_at) >= registration_timeout {
                         self.raw_line(conn, b"ERROR :Registration timeout".to_vec());
                         self.request_close(conn, CloseReason::RegistrationTimeout);
                     }

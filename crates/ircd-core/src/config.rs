@@ -277,8 +277,11 @@ pub enum ConfigError {
     #[error("listener host must not be empty and the port must be non-zero")]
     InvalidListener,
     /// The flood control parameters are unusable.
-    #[error("flood rate must be positive and burst at least 1")]
+    #[error("flood rate must be a finite positive number and burst a finite number of at least 1")]
     InvalidFlood,
+    /// No host is allowed to connect.
+    #[error("[access] allow must not be empty; use [\"*\"] to admit every host not denied")]
+    EmptyAllowList,
 }
 
 impl Config {
@@ -326,8 +329,15 @@ impl Config {
         if self.access.max_connections_per_ip == 0 {
             return Err(ConfigError::InvalidLimit("max_connections_per_ip"));
         }
-        if self.flood.rate_per_second <= 0.0 || self.flood.burst < 1.0 {
+        // NaN compares false with everything, so test for the accepted range
+        // instead of the rejected one.
+        let rate = self.flood.rate_per_second;
+        let burst = self.flood.burst;
+        if !(rate.is_finite() && burst.is_finite() && rate > 0.0 && burst >= 1.0) {
             return Err(ConfigError::InvalidFlood);
+        }
+        if self.access.allow.is_empty() {
+            return Err(ConfigError::EmptyAllowList);
         }
 
         for listener in &self.listeners {

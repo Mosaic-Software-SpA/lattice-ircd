@@ -112,7 +112,10 @@ impl Message {
                 break;
             }
         }
-        if line.is_empty() || line.contains(&0) {
+        // After the framing terminators are removed, any NUL, CR or LF left
+        // inside the line would be relayed verbatim and could be read by
+        // another client as the start of a new line.
+        if line.is_empty() || line.iter().any(|byte| matches!(*byte, 0 | b'\r' | b'\n')) {
             return None;
         }
 
@@ -161,11 +164,11 @@ impl Message {
             params.push(line[start..index].to_vec());
         }
 
+        while index < line.len() && line[index] == b' ' {
+            index += 1;
+        }
         if index < line.len() {
-            if line[index] == b' ' {
-                index += 1;
-            }
-            if index < line.len() && line[index] == b':' {
+            if line[index] == b':' {
                 index += 1;
             }
             params.push(line[index..].to_vec());
