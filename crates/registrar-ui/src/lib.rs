@@ -100,9 +100,7 @@ impl AccountKey {
 /// Returns a JavaScript exception for unsupported difficulties.
 #[wasm_bindgen]
 pub fn solve_pow(account: &str, nonce: &str, difficulty: u32) -> Result<String, JsValue> {
-    if difficulty == 0 || difficulty > MAX_DIFFICULTY {
-        return Err(JsValue::from_str("unsupported proof-of-work difficulty"));
-    }
+    check_difficulty(difficulty).map_err(JsValue::from_str)?;
     let mut counter = 0_u64;
     loop {
         let solution = format!("{counter:x}");
@@ -118,6 +116,17 @@ pub fn solve_pow(account: &str, nonce: &str, difficulty: u32) -> Result<String, 
         }
         counter = counter.wrapping_add(1);
     }
+}
+
+/// Refuse a difficulty the solver would never finish or that proves nothing.
+///
+/// Kept apart from [`solve_pow`] so the rule is testable on the host: a
+/// `JsValue` error can only be built inside a WebAssembly runtime.
+fn check_difficulty(difficulty: u32) -> Result<(), &'static str> {
+    if difficulty == 0 || difficulty > MAX_DIFFICULTY {
+        return Err("unsupported proof-of-work difficulty");
+    }
+    Ok(())
 }
 
 /// The compiled UI version.
@@ -193,10 +202,12 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_arch = "wasm32")]
     fn unsupported_difficulties_are_rejected() {
-        assert!(solve_pow("alice", "abcd", 0).is_err());
-        assert!(solve_pow("alice", "abcd", 29).is_err());
+        assert!(check_difficulty(0).is_err());
+        assert!(check_difficulty(MAX_DIFFICULTY + 1).is_err());
+        assert!(check_difficulty(u32::MAX).is_err());
+        assert!(check_difficulty(1).is_ok());
+        assert!(check_difficulty(MAX_DIFFICULTY).is_ok());
     }
 
     fn hex_decode(value: &str) -> Vec<u8> {

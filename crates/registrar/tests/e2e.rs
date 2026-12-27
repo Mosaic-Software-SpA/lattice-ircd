@@ -33,12 +33,19 @@ use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
 fn require_mldsa() -> bool {
-    Command::new("openssl")
+    let available = Command::new("openssl")
         .args(["list", "-signature-algorithms"])
         .output()
         .is_ok_and(|output| {
             output.status.success() && String::from_utf8_lossy(&output.stdout).contains("ML-DSA-65")
-        })
+        });
+    // A missing ML-DSA implementation is a skip by default, but a failure
+    // when the CI gauntlet demands post-quantum coverage.
+    assert!(
+        available || std::env::var_os("IRCD_REQUIRE_PQ_TESTS").is_none(),
+        "needs OpenSSL with ML-DSA support; IRCD_REQUIRE_PQ_TESTS forbids skipping"
+    );
+    available
 }
 
 fn config(directory: &Path, ca_dir: &Path) -> SignerConfig {
@@ -570,6 +577,7 @@ async fn a_browser_issued_credential_completes_pq_mutual_tls_through_the_bridge(
         check_interval_hours: 6,
         max_connections: 8,
         openssl: "openssl".to_owned(),
+        local_password: None,
     };
     let bridge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bridge_port = bridge_listener.local_addr().unwrap().port();

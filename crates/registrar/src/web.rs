@@ -112,7 +112,56 @@ struct AppState {
     signer: Arc<dyn SignerApi>,
     limiter: Arc<RateLimiter>,
     static_root: Option<Arc<PathBuf>>,
+    /// Last health probe and when it ran. `/healthz` is unauthenticated and
+    /// not rate limited, so its result is cached: a flood of probes must not
+    /// become a flood of signer connections.
+    health: Arc<std::sync::Mutex<Option<(std::time::Instant, bool)>>>,
 }
+
+/// Requests handled at once. Far above honest use of a registration form, and
+/// low enough that a flood cannot exhaust memory or signer connections.
+const MAX_CONCURRENT_REQUESTS: usize = 128;
+
+/// Longest a request may take, body included. It must exceed the signer's own
+/// timeout so that a slow signer is reported as such.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Bounds on concurrent requests and on the time each may take.
+#[derive(Clone)]
+struct LoadLimit {
+    slots: Arc<tokio::sync::Semaphore>,
+    timeout: Duration,
+}
+
+impl LoadLimit {
+    fn new(slots: usize, timeout: Duration) -> Self {
+        Self {
+            slots: Arc::new(tokio::sync::Semaphore::new(slots)),
+            timeout,
+        }
+    }
+}
+
+async fn limit_load(
+    State(limit): State<LoadLimit>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let Ok(_slot) = limit.slots.try_acquire() else {
+        return ApiError::unavailable().into_response();
+    };
+    match tokio::time::timeout(limit.timeout, next.run(request)).await {
+        Ok(response) => response,
+        Err(_) => ApiError {
+            status: StatusCode::REQUEST_TIMEOUT,
+            message: "the request took too long".to_owned(),
+        }
+        .into_response(),
+    }
+}
+
+/// How long a signer health result is reused.
+const HEALTH_CACHE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Build the public application.
 ///
@@ -153,6 +202,7 @@ pub fn build_app(config: WebConfig, signer: Arc<dyn SignerApi>) -> Result<Router
         signer,
         limiter,
         static_root,
+        health: Arc::new(std::sync::Mutex::new(None)),
     };
     let app = Router::new()
         .route("/healthz", get(healthz))
@@ -166,6 +216,10 @@ pub fn build_app(config: WebConfig, signer: Arc<dyn SignerApi>) -> Result<Router
         .route("/register/api/renew", post(api_renew))
         .route("/register/{*path}", get(static_file))
         .layer(DefaultBodyLimit::max(config.max_body_bytes))
+        .layer(middleware::from_fn_with_state(
+            LoadLimit::new(MAX_CONCURRENT_REQUESTS, REQUEST_TIMEOUT),
+            limit_load,
+        ))
         .layer(middleware::from_fn(security_headers))
         .with_state(state);
     Ok(app)
@@ -278,8 +332,13 @@ fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>, trust_forwarded_for:
     let peer_ip = peer.map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |address| address.ip());
     if trust_forwarded_for
         && peer_ip.is_loopback()
+        // The trusted hop wrote the last entry of the last header line. A
+        // proxy that appends its own line leaves a client-supplied line
+        // first, so earlier lines and entries are never trusted.
         && let Some(value) = headers
-            .get("x-forwarded-for")
+            .get_all("x-forwarded-for")
+            .iter()
+            .next_back()
             .and_then(|value| value.to_str().ok())
         && let Some(last) = value
             .split(',')
@@ -320,7 +379,7 @@ fn rate_keys(
     ]
 }
 
-fn check_rate(
+async fn check_rate(
     state: &AppState,
     ip: IpAddr,
     kind: &str,
@@ -328,7 +387,13 @@ fn check_rate(
     window: i64,
 ) -> std::result::Result<(), ApiError> {
     let keys = rate_keys(state, ip, kind, limits, window);
-    match state.limiter.allow(&keys, unix_now()) {
+    // SQLite blocks, for up to its busy timeout under contention; keep that
+    // off the async workers.
+    let limiter = Arc::clone(&state.limiter);
+    let outcome = tokio::task::spawn_blocking(move || limiter.allow(&keys, unix_now()))
+        .await
+        .unwrap_or_else(|error| Err(anyhow::anyhow!("the rate-limit task failed: {error}")));
+    match outcome {
         Ok(true) => Ok(()),
         Ok(false) => Err(ApiError {
             status: StatusCode::TOO_MANY_REQUESTS,
@@ -359,9 +424,30 @@ async fn api_config(State(state): State<AppState>) -> Json<ConfigResponse> {
 async fn healthz(
     State(state): State<AppState>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
-    match call_signer(&state, SignerRequest::Health).await? {
-        SignerResponse::Healthy => Ok(Json(json!({ "status": "ok" }))),
-        other => Err(from_signer_error(other)),
+    let cached = state
+        .health
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+        .filter(|(checked, _)| checked.elapsed() < HEALTH_CACHE)
+        .map(|(_, healthy)| healthy);
+    let healthy = match cached {
+        Some(healthy) => healthy,
+        None => {
+            let healthy = matches!(
+                call_signer(&state, SignerRequest::Health).await,
+                Ok(SignerResponse::Healthy)
+            );
+            if let Ok(mut guard) = state.health.lock() {
+                *guard = Some((std::time::Instant::now(), healthy));
+            }
+            healthy
+        }
+    };
+    if healthy {
+        Ok(Json(json!({ "status": "ok" })))
+    } else {
+        Err(ApiError::unavailable())
     }
 }
 
@@ -376,7 +462,7 @@ async fn api_challenge(
     }
     validate_account(&payload.account).map_err(|error| ApiError::bad_request(error.to_string()))?;
     let ip = client_ip(&headers, Some(connect.0), state.config.trust_forwarded_for);
-    check_rate(&state, ip, "challenge", (30, 100, 2_000), 3_600)?;
+    check_rate(&state, ip, "challenge", (30, 100, 2_000), 3_600).await?;
 
     match call_signer(
         &state,
@@ -424,8 +510,8 @@ async fn api_register(
         .map_err(|_| ApiError::bad_request("signature is invalid"))?;
 
     let ip = client_ip(&headers, Some(connect.0), state.config.trust_forwarded_for);
-    check_rate(&state, ip, "register", (5, 30, 600), 3_600)?;
-    check_rate(&state, ip, "register-day", (10, 100, 300), 86_400)?;
+    check_rate(&state, ip, "register", (5, 30, 600), 3_600).await?;
+    check_rate(&state, ip, "register-day", (10, 100, 300), 86_400).await?;
 
     match call_signer(&state, payload.signer_request()).await? {
         SignerResponse::Issued { certificate } => {
@@ -444,7 +530,7 @@ async fn api_renew_challenge(
 ) -> std::result::Result<Json<ChallengeResponse>, ApiError> {
     validate_account(&payload.account).map_err(|error| ApiError::bad_request(error.to_string()))?;
     let ip = client_ip(&headers, Some(connect.0), state.config.trust_forwarded_for);
-    check_rate(&state, ip, "renew-challenge", (30, 100, 2_000), 3_600)?;
+    check_rate(&state, ip, "renew-challenge", (30, 100, 2_000), 3_600).await?;
     match call_signer(
         &state,
         SignerRequest::Challenge {
@@ -470,7 +556,7 @@ async fn api_renew(
     crate::protocol::parse_signature(&payload.signature)
         .map_err(|_| ApiError::bad_request("signature is invalid"))?;
     let ip = client_ip(&headers, Some(connect.0), state.config.trust_forwarded_for);
-    check_rate(&state, ip, "renew", (30, 100, 1_000), 3_600)?;
+    check_rate(&state, ip, "renew", (30, 100, 1_000), 3_600).await?;
     match call_signer(&state, payload.signer_request()).await? {
         SignerResponse::Issued { certificate } => {
             validate_issued(&certificate, &payload.account)?;
@@ -653,12 +739,94 @@ mod tests {
 
     struct MockSigner {
         response: Mutex<SignerResponse>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl MockSigner {
+        fn new(response: SignerResponse) -> Self {
+            Self {
+                response: Mutex::new(response),
+                calls: Arc::default(),
+            }
+        }
     }
 
     impl SignerApi for MockSigner {
         fn call(&self, _request: SignerRequest) -> Result<SignerResponse> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(self.response.lock().unwrap().clone())
         }
+    }
+
+    /// A registration body that passes every syntactic check, so a refusal
+    /// can only come from the rule a test names.
+    fn registration_body(edit: impl FnOnce(&mut Value)) -> Body {
+        use ml_dsa::pkcs8::EncodePublicKey as _;
+        use ml_dsa::{Keypair as _, MlDsa65, SigningKey};
+
+        let key = SigningKey::<MlDsa65>::from_seed(&[9_u8; 32].into());
+        let spki_pem = key
+            .verifying_key()
+            .to_public_key_pem(ml_dsa::pkcs8::LineEnding::LF)
+            .unwrap();
+        let signature = crate::protocol::sign_with_key(&key, b"any message").unwrap();
+        let mut body = json!({
+            "account": "alice",
+            "spki_pem": spki_pem,
+            "signature": hex::encode(signature),
+            "nonce": "a".repeat(64),
+            "pow_solution": "0",
+            "accepted_terms": true,
+            "terms_version": "2026-12-07",
+            "website": "",
+        });
+        edit(&mut body);
+        Body::from(body.to_string())
+    }
+
+    fn issued(account: &str) -> SignerResponse {
+        SignerResponse::Issued {
+            certificate: IssuedCertificate {
+                account: account.to_owned(),
+                certificate_pem: "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n"
+                    .to_owned(),
+                ca_pem: "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n".to_owned(),
+                fingerprint: format!("sha256:{}", "0".repeat(64)),
+                expires_at: unix_now() + 86_400,
+            },
+        }
+    }
+
+    /// Post a registration and return the status, error text and the number
+    /// of times the signer was reached.
+    async fn register(
+        config: WebConfig,
+        response: SignerResponse,
+        edit: impl FnOnce(&mut Value),
+    ) -> (StatusCode, String, usize) {
+        let signer = MockSigner::new(response);
+        let calls = Arc::clone(&signer.calls);
+        let app = build_app(config, Arc::new(signer)).unwrap();
+        let response = app
+            .oneshot(
+                Request::post("/register/api/register")
+                    .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(registration_body(edit))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let error = body_json(response).await["error"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        (
+            status,
+            error,
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+        )
     }
 
     fn config(directory: &Path) -> WebConfig {
@@ -684,13 +852,7 @@ mod tests {
     }
 
     fn test_app(directory: &Path, response: SignerResponse) -> Router {
-        build_app(
-            config(directory),
-            Arc::new(MockSigner {
-                response: Mutex::new(response),
-            }),
-        )
-        .unwrap()
+        build_app(config(directory), Arc::new(MockSigner::new(response))).unwrap()
     }
 
     fn challenge_response() -> SignerResponse {
@@ -766,80 +928,114 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
-    #[tokio::test]
-    async fn the_honeypot_and_terms_checkbox_are_enforced_before_signing() {
-        let directory = tempfile::tempdir().unwrap();
-        let app = test_app(
-            directory.path(),
-            SignerResponse::Issued {
-                certificate: IssuedCertificate {
-                    account: "alice".to_owned(),
-                    certificate_pem:
-                        "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n".to_owned(),
-                    ca_pem: "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n"
-                        .to_owned(),
-                    fingerprint: format!("sha256:{}", "0".repeat(64)),
-                    expires_at: unix_now() + 86_400,
-                },
-            },
-        );
-        let response = app
-            .oneshot(
-                Request::post("/register/api/register")
-                    .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        r#"{"account":"alice","spki_pem":"x","signature":"x","nonce":"x","pow_solution":"x","accepted_terms":true,"terms_version":"2026-12-07","website":"bot"}"#,
-                    ))
-                    .unwrap(),
+    fn slow_app(slots: usize, timeout: Duration, work: Duration) -> Router {
+        Router::new()
+            .route(
+                "/",
+                get(move || async move {
+                    tokio::time::sleep(work).await;
+                    "done"
+                }),
             )
+            .layer(middleware::from_fn_with_state(
+                LoadLimit::new(slots, timeout),
+                limit_load,
+            ))
+    }
+
+    async fn fetch(app: Router) -> StatusCode {
+        app.oneshot(Request::get("/").body(Body::empty()).unwrap())
             .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            .unwrap()
+            .status()
     }
 
     #[tokio::test]
-    async fn a_plaintext_registration_cannot_turn_into_a_certificate_for_another_account() {
+    async fn a_request_that_takes_too_long_is_abandoned_with_a_timeout_status() {
+        let app = slow_app(4, Duration::from_millis(50), Duration::from_secs(60));
+        assert_eq!(fetch(app).await, StatusCode::REQUEST_TIMEOUT);
+        let app = slow_app(4, Duration::from_secs(5), Duration::ZERO);
+        assert_eq!(fetch(app).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn requests_beyond_the_concurrency_cap_are_refused_and_slots_are_released() {
+        let app = slow_app(1, Duration::from_secs(5), Duration::from_millis(200));
+        let (first, second) = tokio::join!(fetch(app.clone()), fetch(app.clone()));
+        assert_eq!(first, StatusCode::OK);
+        assert_eq!(second, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(fetch(app).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_well_formed_registration_reaches_the_signer_and_returns_the_certificate() {
         let directory = tempfile::tempdir().unwrap();
-        let app = test_app(
-            directory.path(),
-            SignerResponse::Issued {
-                certificate: IssuedCertificate {
-                    account: "mallory".to_owned(),
-                    certificate_pem:
-                        "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n".to_owned(),
-                    ca_pem: "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n"
-                        .to_owned(),
-                    fingerprint: format!("sha256:{}", "0".repeat(64)),
-                    expires_at: unix_now() + 86_400,
-                },
-            },
+        let (status, error, calls) =
+            register(config(directory.path()), issued("alice"), |_| {}).await;
+        assert_eq!(status, StatusCode::OK, "{error}");
+        assert_eq!(calls, 1);
+    }
+
+    #[tokio::test]
+    async fn the_honeypot_and_terms_checkbox_are_enforced_before_signing() {
+        let directory = tempfile::tempdir().unwrap();
+        let (status, error, calls) = register(config(directory.path()), issued("alice"), |body| {
+            body["website"] = json!("bot");
+        })
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error, "the request could not be accepted");
+        assert_eq!(calls, 0);
+
+        let (status, error, calls) = register(config(directory.path()), issued("alice"), |body| {
+            body["accepted_terms"] = json!(false);
+        })
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error, "you must accept the acceptable use policy");
+        assert_eq!(calls, 0);
+    }
+
+    #[tokio::test]
+    async fn a_certificate_issued_for_another_account_is_never_returned() {
+        let directory = tempfile::tempdir().unwrap();
+        let (status, _, calls) =
+            register(config(directory.path()), issued("mallory"), |_| {}).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            calls, 1,
+            "the mismatch must be caught on the signer's answer"
         );
-        let response = app
-            .oneshot(
-                Request::post("/register/api/register")
-                    .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        r#"{"account":"alice","spki_pem":"x","signature":"x","nonce":"x","pow_solution":"x","accepted_terms":true,"terms_version":"2026-12-07","website":""}"#,
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn malformed_registration_fields_are_refused_before_signing() {
+        let directory = tempfile::tempdir().unwrap();
+        for (field, value) in [
+            ("account", json!("../etc")),
+            ("nonce", json!("short")),
+            ("pow_solution", json!("not-hex")),
+            ("spki_pem", json!("x")),
+            ("signature", json!("abcd")),
+        ] {
+            let (status, error, calls) =
+                register(config(directory.path()), issued("alice"), |body| {
+                    body[field] = value;
+                })
+                .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {error}");
+            assert_eq!(calls, 0, "{field} reached the signer");
+        }
     }
 
     #[tokio::test]
     async fn closed_registration_and_stale_terms_are_refused_before_any_signing() {
         let directory = tempfile::tempdir().unwrap();
-        let mut config = config(directory.path());
-        config.registration_enabled = false;
+        let mut no_registration = config(directory.path());
+        no_registration.registration_enabled = false;
         let app = build_app(
-            config,
-            Arc::new(MockSigner {
-                response: Mutex::new(challenge_response()),
-            }),
+            no_registration,
+            Arc::new(MockSigner::new(challenge_response())),
         )
         .unwrap();
         let response = app
@@ -854,20 +1050,23 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
 
-        let app = test_app(directory.path(), challenge_response());
-        let response = app
-            .oneshot(
-                Request::post("/register/api/register")
-                    .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        r#"{"account":"alice","spki_pem":"x","signature":"x","nonce":"x","pow_solution":"x","accepted_terms":true,"terms_version":"old","website":""}"#,
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let (status, error, calls) = register(config(directory.path()), issued("alice"), |body| {
+            body["terms_version"] = json!("old");
+        })
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            error,
+            "the acceptable use policy has changed; reload the page"
+        );
+        assert_eq!(calls, 0);
+
+        let mut closed = config(directory.path());
+        closed.registration_enabled = false;
+        let (status, error, calls) = register(closed, issued("alice"), |_| {}).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(error, "registration is closed");
+        assert_eq!(calls, 0);
     }
 
     #[tokio::test]
@@ -888,18 +1087,96 @@ mod tests {
 
         let mut config = config(directory.path());
         config.static_dir = None;
-        let app = build_app(
-            config,
-            Arc::new(MockSigner {
-                response: Mutex::new(challenge_response()),
-            }),
-        )
-        .unwrap();
+        let app = build_app(config, Arc::new(MockSigner::new(challenge_response()))).unwrap();
         let response = app
             .oneshot(Request::get("/register").body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    struct CountingSigner {
+        calls: std::sync::atomic::AtomicUsize,
+        healthy: bool,
+    }
+
+    impl SignerApi for CountingSigner {
+        fn call(&self, _request: SignerRequest) -> Result<SignerResponse> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.healthy {
+                Ok(SignerResponse::Healthy)
+            } else {
+                anyhow::bail!("signer is down")
+            }
+        }
+    }
+
+    async fn health_flood(healthy: bool) -> (usize, Vec<StatusCode>) {
+        let directory = tempfile::tempdir().unwrap();
+        let signer = Arc::new(CountingSigner {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            healthy,
+        });
+        let app = build_app(config(directory.path()), signer.clone()).unwrap();
+        let mut statuses = Vec::new();
+        for _ in 0..25 {
+            let response = app
+                .clone()
+                .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            statuses.push(response.status());
+        }
+        (
+            signer.calls.load(std::sync::atomic::Ordering::SeqCst),
+            statuses,
+        )
+    }
+
+    #[tokio::test]
+    async fn repeated_health_checks_reach_the_signer_once_per_cache_period() {
+        let (calls, statuses) = health_flood(true).await;
+        assert_eq!(calls, 1);
+        assert!(statuses.iter().all(|status| *status == StatusCode::OK));
+    }
+
+    #[tokio::test]
+    async fn an_unhealthy_signer_is_reported_without_being_hammered() {
+        let (calls, statuses) = health_flood(false).await;
+        assert_eq!(calls, 1);
+        assert!(
+            statuses
+                .iter()
+                .all(|status| *status == StatusCode::SERVICE_UNAVAILABLE)
+        );
+    }
+
+    #[test]
+    fn a_forwarded_header_supplied_by_the_client_is_ignored_when_the_proxy_appends_its_own() {
+        // Proxies that append a separate header line leave the client's own
+        // line first; only the last line was written by the trusted hop.
+        let mut headers = HeaderMap::new();
+        headers.append("x-forwarded-for", "203.0.113.7".parse().unwrap());
+        headers.append("x-forwarded-for", "198.51.100.9".parse().unwrap());
+        let loopback: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        assert_eq!(
+            client_ip(&headers, Some(loopback), true),
+            "198.51.100.9".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn an_unparseable_forwarded_address_falls_back_to_the_peer_address() {
+        let loopback: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        for value in ["not-an-address", "", " , ", "203.0.113.7, bogus"] {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-forwarded-for", value.parse().unwrap());
+            assert_eq!(
+                client_ip(&headers, Some(loopback), true),
+                loopback.ip(),
+                "{value:?}"
+            );
+        }
     }
 
     #[test]
