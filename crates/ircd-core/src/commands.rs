@@ -1943,4 +1943,29 @@ mod tests {
         );
         assert_eq!(hex_fingerprint(&[0xff; 32]), "ff".repeat(32));
     }
+
+    #[test]
+    fn channel_names_that_are_not_utf8_never_reach_a_shared_channel() {
+        let mut state = server();
+        let send = |state: &mut ServerState, conn, command: &str, name: &[u8]| {
+            let params = vec![name.to_vec(), b"hi".to_vec()];
+            let command = crate::message::Command::Named(command.to_owned());
+            state.handle(conn, Message::new(command, params), NOW);
+            state.take_outbox()
+        };
+        for (conn, name) in [
+            (1, &b"#\xff"[..]),
+            (2, b"#\xfe"),
+            (2, "#\u{fffd}".as_bytes()),
+        ] {
+            let sent = send(&mut state, conn, "JOIN", name);
+            assert_eq!(sent.len(), 1);
+            assert!(sent[0].line.starts_with(b":irc.test 403 "), "{name:?}");
+        }
+        assert_eq!(state.channels.len(), 1, "only the fixture's #room exists");
+        for command in ["PRIVMSG", "TOPIC", "PART"] {
+            let sent = send(&mut state, 1, command, b"#\xfd");
+            assert!(sent.iter().all(|outbound| outbound.conn == 1), "{command}");
+        }
+    }
 }

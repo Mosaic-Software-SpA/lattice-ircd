@@ -78,7 +78,7 @@ pub fn validate_nick(nick: &[u8], max_len: usize) -> Result<(), ProtoError> {
 /// # Errors
 ///
 /// Returns an error when the name is empty, too long, has an unknown prefix,
-/// contains a forbidden separator, or has a malformed safe-channel identifier.
+/// contains a forbidden separator, is not UTF-8, or has a malformed safe-channel identifier.
 pub fn validate_channel(name: &[u8], max_len: usize) -> Result<ChannelKind, ProtoError> {
     if name.is_empty() {
         return Err(ProtoError::Empty);
@@ -104,6 +104,13 @@ pub fn validate_channel(name: &[u8], max_len: usize) -> Result<ChannelKind, Prot
     }
     if kind == ChannelKind::Safe {
         validate_safe_channel(name)?;
+    }
+    // Names are stored as text. Undecodable bytes all become U+FFFD, so two
+    // different names would address one channel; refusing U+FFFD itself as well
+    // means no channel can ever receive what was sent to such a name.
+    match std::str::from_utf8(name) {
+        Ok(text) if !text.contains(char::REPLACEMENT_CHARACTER) => {}
+        _ => return Err(ProtoError::InvalidCharacter),
     }
     Ok(kind)
 }
@@ -232,7 +239,7 @@ mod tests {
             );
             assert_eq!(
                 validate_channel(&[b'#', byte], 50).is_ok(),
-                !b"\0\x07\n\r ,:".contains(&byte),
+                byte.is_ascii() && !b"\0\x07\n\r ,:".contains(&byte),
                 "name {byte:#04x}"
             );
         }
@@ -279,6 +286,27 @@ mod tests {
         for byte in 0..=u8::MAX {
             let allowed = matches!(byte, 1..=5 | 7 | 8 | 12 | 14..=31 | 33..=127);
             assert_eq!(validate_key(&[byte]).is_ok(), allowed, "{byte:#04x}");
+        }
+    }
+
+    #[test]
+    fn a_channel_name_that_is_not_utf8_is_refused() {
+        for bad in [
+            &b"#\xff"[..],
+            b"#caf\xe9",
+            b"&\xc3",
+            b"+a\x80b",
+            b"#\xed\xa0\x80",
+            b"#\xc0\xaf",
+            b"!ABC12\xff",
+            // What the bytes above decode to: such a channel would receive
+            // everything sent to any of them.
+            "#\u{fffd}".as_bytes(),
+        ] {
+            assert_eq!(validate_channel(bad, 50), Err(InvalidCharacter), "{bad:?}");
+        }
+        for good in ["#caf\u{e9}", "#\u{1f600}", "&\u{65e5}\u{672c}"] {
+            assert!(validate_channel(good.as_bytes(), 50).is_ok(), "{good}");
         }
     }
 }
