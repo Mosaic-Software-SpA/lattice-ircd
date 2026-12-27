@@ -527,7 +527,8 @@ impl Signer {
     /// # Errors
     ///
     /// Returns an error when the certificate does not match the CA, account, or
-    /// ML-DSA-65 profile.
+    /// ML-DSA-65 profile, or when the account is revoked and
+    /// `allow_revoked_import` is off.
     pub fn import_account(&self, account: &str, certificate_file: &Path) -> Result<Account> {
         protocol::validate_account(account)?;
         let pem = fs::read(certificate_file)
@@ -558,11 +559,11 @@ impl Signer {
         let now = unix_now();
         self.db.import_account(
             account,
-            &public_key.raw,
-            &public_key.spki_sha256,
+            &public_key,
             &issued.fingerprint,
             issued.expires_at,
             now,
+            self.config.allow_revoked_import,
         )?;
         self.db
             .account(account)?
@@ -855,6 +856,7 @@ mod tests {
             pow_difficulty: 8,
             challenge_ttl_seconds: 600,
             min_challenge_age_seconds: 0,
+            allow_revoked_import: false,
             revocation_file: None,
         }
     }

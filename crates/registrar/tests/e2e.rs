@@ -61,6 +61,7 @@ fn config(directory: &Path, ca_dir: &Path) -> SignerConfig {
         pow_difficulty: 8,
         challenge_ttl_seconds: 600,
         min_challenge_age_seconds: 0,
+        allow_revoked_import: false,
         revocation_file: Some(directory.join("revoked.txt")),
     }
 }
@@ -480,6 +481,43 @@ fn an_imported_administrator_certificate_is_recorded_for_renewal() {
             .import_account("other", &ca_dir.join("admin.pem"))
             .is_err()
     );
+}
+
+#[test]
+fn a_revoked_account_is_imported_again_only_when_the_configuration_allows_it() {
+    if !require_mldsa() {
+        eprintln!("SKIP: needs OpenSSL with ML-DSA support");
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let ca_dir = directory.path().join("ca");
+    ircd_cert::init_ca(&ca_dir, "Import Test CA", 30).unwrap();
+    for name in ["admin", "Admin"] {
+        ircd_cert::issue_client(&ca_dir, name, 30).unwrap();
+    }
+    let mut settings = config(directory.path(), &ca_dir);
+    let import = |settings: &SignerConfig, name: &str| {
+        Signer::open(settings.clone())
+            .unwrap()
+            .import_account(name, &ca_dir.join(format!("{name}.pem")))
+    };
+    import(&settings, "admin").unwrap();
+    import(&settings, "admin").expect("an active account can be imported again");
+    let signer = Signer::open(settings.clone()).unwrap();
+    signer.revoke("admin").unwrap();
+    let before = signer.list().unwrap();
+    // IRC ignores case, so another spelling is the same identity.
+    for name in ["admin", "Admin"] {
+        let error = import(&settings, name).unwrap_err().to_string();
+        assert!(error.contains("allow_revoked_import"), "{name}: {error}");
+    }
+    let after = signer.list().unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].status, "revoked");
+    assert_eq!(after[0].renewed_at, before[0].renewed_at);
+
+    settings.allow_revoked_import = true;
+    assert_eq!(import(&settings, "admin").unwrap().status, "active");
 }
 
 #[test]

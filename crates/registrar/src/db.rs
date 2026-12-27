@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 
-use crate::protocol::Purpose;
+use crate::protocol::{PublicKey, Purpose};
 
 /// Result of reserving an account name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +70,17 @@ fn name_taken(connection: &Connection, account: &str) -> Result<bool> {
             |row| row.get(0),
         )
         .context("cannot check the account name")
+}
+
+/// Whether the name is revoked in any spelling; IRC ignores case.
+fn name_revoked(connection: &Connection, account: &str) -> Result<bool> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM accounts WHERE name = ?1 COLLATE NOCASE AND status = 'revoked')",
+            params![account],
+            |row| row.get(0),
+        )
+        .context("cannot check whether the account is revoked")
 }
 
 /// Stored form of a challenge purpose.
@@ -628,20 +639,27 @@ impl SignerDb {
     ///
     /// # Errors
     ///
-    /// Returns an error when the row cannot be written.
+    /// Returns an error when the row cannot be written, or when the account is
+    /// revoked and `allow_revoked` is false.
     pub fn import_account(
         &self,
         name: &str,
-        public_key: &[u8],
-        spki_sha256: &str,
+        public_key: &PublicKey,
         fingerprint: &str,
         not_after: i64,
         now: i64,
+        allow_revoked: bool,
     ) -> Result<()> {
         let mut connection = self.connect()?;
         let transaction = connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .context("cannot begin the import transaction")?;
+        if !allow_revoked && name_revoked(&transaction, name)? {
+            bail!(
+                "account {name} is revoked; set allow_revoked_import = true in the signer \
+                 configuration to make it active again"
+            );
+        }
         record_certificate(&transaction, name, fingerprint, not_after, now)?;
         transaction
             .execute(
@@ -650,7 +668,7 @@ impl SignerDb {
                  ON CONFLICT(name) DO UPDATE SET public_key = excluded.public_key, spki_sha256 = excluded.spki_sha256, \
                      cert_fingerprint = excluded.cert_fingerprint, cert_not_after = excluded.cert_not_after, \
                      status = 'active', source = 'import', renewed_at = excluded.renewed_at",
-                params![name, public_key, spki_sha256, fingerprint, not_after, now],
+                params![name, public_key.raw, public_key.spki_sha256, fingerprint, not_after, now],
             )
             .context("cannot import the account")?;
         transaction.commit().context("cannot commit the import")
@@ -802,6 +820,14 @@ mod tests {
         .unwrap();
     }
 
+    fn key() -> PublicKey {
+        PublicKey {
+            pem: String::new(),
+            raw: vec![1],
+            spki_sha256: "h".to_owned(),
+        }
+    }
+
     #[test]
     fn account_names_are_unique_so_two_people_cannot_claim_the_same_certificate_identity() {
         let (_directory, db) = database();
@@ -903,7 +929,7 @@ mod tests {
     fn expired_certificates_are_not_listed_for_revocation() {
         let directory = tempfile::tempdir().unwrap();
         let db = SignerDb::open(&directory.path().join("signer.db")).unwrap();
-        db.import_account("alice", &[1], "h", "sha256:old", 100, 1)
+        db.import_account("alice", &key(), "sha256:old", 100, 1, false)
             .unwrap();
         db.update_certificate("alice", "sha256:new", 900, 50)
             .unwrap();
@@ -983,7 +1009,7 @@ mod tests {
         let db = SignerDb::open(&directory.path().join("signer.db")).unwrap();
         portal_account(&db, "mallory", 1_000);
         db.revoke("mallory").unwrap();
-        db.import_account("operator", &[1], "h", "sha256:op", 1_000, 1)
+        db.import_account("operator", &key(), "sha256:op", 1_000, 1, false)
             .unwrap();
 
         let purged = db.purge_expired(1_000 + 400 * DAY).unwrap();
@@ -1188,8 +1214,8 @@ mod tests {
                 db.purge_expired(1).map(drop)
             }),
             ("cannot revoke the account", |db| db.revoke("a").map(drop)),
-            ("cannot record the issued certificate", |db| {
-                db.import_account("a", &[1], "h", "f", 1, 1)
+            ("cannot check whether the account is revoked", |db| {
+                db.import_account("a", &key(), "f", 1, 1, false)
             }),
             ("cannot prepare the account list", |db| db.list().map(drop)),
             ("cannot count active accounts", |db| db.stats().map(drop)),

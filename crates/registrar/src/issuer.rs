@@ -285,6 +285,7 @@ mod tests {
             pow_difficulty: 8,
             challenge_ttl_seconds: 600,
             min_challenge_age_seconds: 0,
+            allow_revoked_import: false,
             revocation_file: None,
         }
     }

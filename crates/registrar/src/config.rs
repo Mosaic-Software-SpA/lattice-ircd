@@ -49,6 +49,9 @@ pub struct SignerConfig {
     /// Optional file that receives `sha256:<hex>` lines for revoked certificates.
     #[serde(default)]
     pub revocation_file: Option<PathBuf>,
+    /// Let `import-account` make a revoked account active again.
+    #[serde(default)]
+    pub allow_revoked_import: bool,
 }
 
 fn default_openssl() -> String {
@@ -414,6 +417,7 @@ mod tests {
             pow_difficulty: 18,
             challenge_ttl_seconds: 600,
             min_challenge_age_seconds: 2,
+            allow_revoked_import: false,
             revocation_file: None,
         }
     }
@@ -846,5 +850,32 @@ mod tests {
                 ),
             ],
         );
+    }
+
+    #[test]
+    fn importing_revoked_accounts_is_off_unless_a_boolean_turns_it_on() {
+        let example = include_str!("../../../signer.example.toml");
+        let parse = |line: &str| {
+            let text = example.replace("allow_revoked_import = false", line);
+            let table: toml::Table = toml::from_str(&text).unwrap();
+            table["signer"].clone().try_into::<SignerConfig>()
+        };
+        assert!(
+            !parse("allow_revoked_import = false")
+                .unwrap()
+                .allow_revoked_import
+        );
+        assert!(!parse("").unwrap().allow_revoked_import);
+        assert!(
+            parse("allow_revoked_import = true")
+                .unwrap()
+                .allow_revoked_import
+        );
+        for bad in ["\"true\"", "1", "[]"] {
+            assert!(
+                parse(&format!("allow_revoked_import = {bad}")).is_err(),
+                "{bad}"
+            );
+        }
     }
 }
