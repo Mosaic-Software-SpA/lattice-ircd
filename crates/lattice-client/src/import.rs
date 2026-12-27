@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::cert::{
     CertificateInfo, certificate_matches, create_private_directory, days_remaining_at,
-    inspect_certificate, load_signing_material, renewal_due, write_atomic,
+    inspect_certificate, load_signing_material, renewal_due, verify_issued_by, write_atomic,
 };
 use crate::config::{ClientConfig, config_directory, validate_account, write_config};
 
@@ -51,11 +51,12 @@ pub struct ImportOutcome {
 /// # Errors
 ///
 /// Returns an error when the account, server, or registrar is invalid, the
-/// certificate does not match the key, or any destination cannot be written.
+/// certificate does not match the key or was not signed by the CA, the existing
+/// `local_password` cannot be kept, or any destination cannot be written.
 pub fn import(request: &ImportRequest) -> Result<ImportOutcome> {
     // Everything the user typed is checked before the first file is written,
     // so a typo cannot leave a credential installed without a configuration.
-    let config = imported_config(&request.account, &request.server, &request.registrar)?;
+    let mut config = imported_config(&request.account, &request.server, &request.registrar)?;
     let config_dir = config_directory(&request.config_path)?;
     create_private_directory(&config_dir)?;
 
@@ -66,6 +67,7 @@ pub fn import(request: &ImportRequest) -> Result<ImportOutcome> {
     if ca_info.common_name.is_empty() {
         bail!("the CA certificate has no common name");
     }
+    verify_issued_by(&info, &ca_info).context("the certificate is not signed by the given CA")?;
 
     let certificate_path = config_dir.join(&config.certificate);
     let key_path = config_dir.join(&config.private_key);
@@ -77,6 +79,20 @@ pub fn import(request: &ImportRequest) -> Result<ImportOutcome> {
                 path.display()
             );
         }
+    }
+
+    // Losing the password would silently open the bridge to every local user.
+    if fs::symlink_metadata(&request.config_path).is_ok() {
+        config.local_password = fs::read(&request.config_path)
+            .map_err(anyhow::Error::from)
+            .and_then(|contents| existing_local_password(&contents))
+            .with_context(|| {
+                format!(
+                    "cannot keep local_password from {}; correct or remove that file",
+                    request.config_path.display()
+                )
+            })?;
+        config.validate()?;
     }
 
     let certificate_pem = fs::read(&request.certificate)
@@ -98,6 +114,24 @@ pub fn import(request: &ImportRequest) -> Result<ImportOutcome> {
         private_key: key_path,
         ca: ca_path,
     })
+}
+
+/// The `local_password` in an existing configuration file, whose other
+/// settings may be outdated.
+fn existing_local_password(contents: &[u8]) -> Result<Option<String>> {
+    // The parser's own message would quote the file, password included.
+    let table: toml::Table = std::str::from_utf8(contents)
+        .ok()
+        .and_then(|text| toml::from_str(text).ok())
+        .context("the file is not valid TOML")?;
+    match table
+        .get("client")
+        .and_then(|client| client.get("local_password"))
+    {
+        None => Ok(None),
+        Some(toml::Value::String(password)) => Ok(Some(password.clone())),
+        Some(_) => bail!("local_password is not a string"),
+    }
 }
 
 /// The validated configuration an import writes for an account.
@@ -219,21 +253,10 @@ mod tests {
         if !require_mldsa() {
             return;
         }
-        let source = tempfile::tempdir().unwrap();
         let destination = tempfile::tempdir().unwrap();
-        let (cert, key) = self_signed(source.path(), "alice");
-        let (ca, _) = self_signed(source.path(), "Test CA");
         let config_path = destination.path().join("client/client.toml");
-        let request = ImportRequest {
-            account: "alice".to_owned(),
-            server: "irc.example.com:6697".to_owned(),
-            registrar: "https://register.example.com".to_owned(),
-            certificate: cert,
-            private_key: key,
-            ca,
-            config_path: config_path.clone(),
-            force: false,
-        };
+        let (_source, mut request) = valid_request();
+        request.config_path = config_path.clone();
         let outcome = import(&request).unwrap();
         let config = ClientConfig::load(&config_path).unwrap();
         assert!(status(&config, destination.path().join("client").as_path()).is_ok());
@@ -455,7 +478,7 @@ mod tests {
             assert_eq!(fs::read_to_string(&path).unwrap(), "original");
             fs::remove_file(&path).unwrap();
         }
-        fs::write(client.join("client.toml"), "original").unwrap();
+        fs::write(client.join("client.toml"), "[client]\n").unwrap();
         request.force = true;
         import(&request).unwrap();
         ClientConfig::load(&request.config_path).unwrap();
@@ -489,6 +512,85 @@ mod tests {
         assert!(
             fresh.contains("days_remaining=20\nrenewal_due=false"),
             "{fresh}"
+        );
+    }
+
+    #[test]
+    fn a_certificate_that_the_given_ca_did_not_sign_is_not_installed() {
+        if !require_mldsa() {
+            return;
+        }
+        let (directory, valid) = valid_request();
+        // The same name but another key, and another name altogether.
+        for (name, reason) in [
+            ("Test CA", "signature verification failed"),
+            ("Other CA", "names a different issuer"),
+        ] {
+            let ca = directory.path().join("other-ca.pem");
+            fs::write(&ca, Authority::new(name).pem()).unwrap();
+            let request = ImportRequest {
+                ca,
+                force: true,
+                ..valid.clone()
+            };
+            let error = format!("{:#}", import(&request).unwrap_err());
+            assert!(error.contains("not signed by the given CA"), "{error}");
+            assert!(error.contains(reason), "{error}");
+            assert!(file_names(&directory.path().join("client")).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_forced_import_keeps_the_local_password() {
+        if !require_mldsa() {
+            return;
+        }
+        let (_directory, mut request) = valid_request();
+        import(&request).unwrap();
+        let mut config = ClientConfig::load(&request.config_path).unwrap();
+        assert_eq!(config.local_password, None);
+        config.local_password = Some("correct-horse-battery".to_owned());
+        write_config(&request.config_path, &config).unwrap();
+        request.force = true;
+        request.server = "irc.example.org:6697".to_owned();
+        import(&request).unwrap();
+        let replaced = ClientConfig::load(&request.config_path).unwrap();
+        assert_eq!(replaced.server, "irc.example.org:6697");
+        assert_eq!(replaced.local_password, config.local_password);
+    }
+
+    #[test]
+    fn a_forced_import_never_drops_a_password_it_cannot_carry_over() {
+        if !require_mldsa() {
+            return;
+        }
+        let (directory, mut request) = valid_request();
+        request.force = true;
+        let client = directory.path().join("client");
+        create_private_directory(&client).unwrap();
+        for (existing, reason) in [
+            (&b"not toml"[..], "cannot keep local_password"),
+            (b"\xff\xfe", "cannot keep local_password"),
+            (b"[client]\nlocal_password = 7\n", "is not a string"),
+            (
+                b"[client]\nlocal_password = \"short\"\n",
+                "must contain between",
+            ),
+        ] {
+            fs::write(client.join("client.toml"), existing).unwrap();
+            assert_refused(import(&request), reason);
+            assert_eq!(file_names(&client), ["client.toml"]);
+            assert_eq!(fs::read(client.join("client.toml")).unwrap(), existing);
+        }
+        // Other settings of the old file may be outdated or invalid.
+        let old =
+            "[client]\nserver = \"\"\nunknown = 1\nlocal_password = \"correct-horse-battery\"\n";
+        fs::write(client.join("client.toml"), old).unwrap();
+        import(&request).unwrap();
+        let config = ClientConfig::load(&request.config_path).unwrap();
+        assert_eq!(
+            config.local_password.as_deref(),
+            Some("correct-horse-battery")
         );
     }
 }
