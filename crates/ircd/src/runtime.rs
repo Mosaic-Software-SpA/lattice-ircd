@@ -299,6 +299,14 @@ fn ensure_listeners(config: &Config) -> Result<()> {
     Ok(())
 }
 
+/// The peer address with an IPv4-mapped IPv6 address turned back into IPv4.
+///
+/// A listener on `::` reports IPv4 peers as `::ffff:a.b.c.d`; bans and
+/// operator host masks written for the IPv4 address would never match that.
+fn canonical_peer(peer: std::net::SocketAddr) -> std::net::SocketAddr {
+    std::net::SocketAddr::new(peer.ip().to_canonical(), peer.port())
+}
+
 /// Where to reach a listener bound to `host`: a wildcard address is probed
 /// over loopback.
 fn probe_host(host: &str) -> &str {
@@ -472,7 +480,7 @@ fn spawn_listener(
                 accepted = tcp.accept() => accepted,
             };
             let (stream, peer) = match accepted {
-                Ok(accepted) => accepted,
+                Ok((stream, peer)) => (stream, canonical_peer(peer)),
                 Err(error) => {
                     // Typically EMFILE/ENFILE. Without a pause the loop would
                     // spin on the same error and starve everything else.
@@ -1057,5 +1065,22 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(ended.unwrap().is_none());
+    }
+
+    #[test]
+    fn an_ipv4_peer_of_a_dual_stack_listener_is_known_by_its_ipv4_address() {
+        for (seen, expected) in [
+            ("[::ffff:192.0.2.1]:5000", "192.0.2.1:5000"),
+            ("192.0.2.1:5000", "192.0.2.1:5000"),
+            ("[2001:db8::1]:5000", "[2001:db8::1]:5000"),
+            ("[::1]:5000", "[::1]:5000"),
+            // The deprecated IPv4-compatible form is not a mapped address.
+            ("[::192.0.2.1]:5000", "[::192.0.2.1]:5000"),
+        ] {
+            assert_eq!(
+                canonical_peer(seen.parse().unwrap()),
+                expected.parse().unwrap()
+            );
+        }
     }
 }

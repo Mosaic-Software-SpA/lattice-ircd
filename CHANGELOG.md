@@ -126,6 +126,14 @@ All notable changes to this project are documented here. The format follows
   resolving a tool from `PATH`.
 - The workspace is now 0.2.0; path-dependency versions are synchronized.
 
+- `ircd-cert`: a validity of zero days, a CA name longer than 64 characters or
+  containing `+`, a `DNS:` name with a colon and an `IP:` value that is not an
+  address are refused.
+- `lattice-client`: an IPv6 server must be written `[address]:port`; a registrar
+  URL with a query, a fragment, a missing host or a bad port is refused; empty
+  or relative `XDG_CONFIG_HOME`, `HOME` and `APPDATA` values are ignored; and
+  `import` needs `--force` to replace an existing `client.toml`.
+
 ### Security
 
 - The web process holds no CA key and binds loopback only; the signer has no
@@ -154,8 +162,20 @@ All notable changes to this project are documented here. The format follows
 - The registrar uses the last `X-Forwarded-For` entry (the one the trusted
   proxy appended) and caches signer health for five seconds.
 
+- An IPv4 client that reaches an IPv6 socket (`::ffff:a.b.c.d`) is treated as
+  its IPv4 address. Bans and operator host masks now match it on a `::`
+  listener, and the registrar no longer counts all such clients as one subnet.
+- A `+` in a CA name can no longer add a second field to the CA subject.
+- `ircd-cert` does not write through a dangling symlink.
+- The signer socket protocol rejects unknown fields in health messages, and the
+  web service checks that a returned fingerprint is hexadecimal.
+
 ### Fixed
 
+- A failed `ircd-cert init-ca` removes the key it created, so it can be retried.
+- `lattice-client run` logs the warning about a missing `local_password`.
+- `lattice-client` refuses a renewed certificate that the TLS stack could not
+  load, and an account named `ca`, whose certificate would replace the CA's.
 - OpenBSD build with `-D warnings`: keepalive constants unused on that
   platform are no longer compiled there.
 - AUR recipes pin the current checksum of `lattice-ircd.service`.
