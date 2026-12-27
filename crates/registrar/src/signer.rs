@@ -2023,6 +2023,13 @@ mod tests {
         assert_refused(prepare_socket(&socket), "already listening", "in use");
         drop(listener);
         assert!(socket.exists());
+        // A child process that another test is starting right now holds a copy
+        // of the listener until it executes its program.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+            assert!(std::time::Instant::now() < deadline, "still listening");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         prepare_socket(&socket).unwrap();
         assert!(!socket.exists());
 
