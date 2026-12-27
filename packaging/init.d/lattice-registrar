@@ -16,7 +16,9 @@ DAEMON=/usr/local/bin/lattice-registrar
 CONFIG=/etc/lattice-registrar/web.toml
 USER=lattice-registrar
 GROUP=lattice-registrar
-PIDFILE=/run/lattice-registrar/lattice-registrar.pid
+# Not /run/lattice-registrar: that is the signer's socket directory and must
+# stay owned by the signer user.
+PIDFILE=/run/lattice-registrar-web/lattice-registrar.pid
 RUST_LOG=${RUST_LOG:-registrar=info,warn}
 export RUST_LOG
 
@@ -66,7 +68,7 @@ do_start() {
         echo "lattice-registrar is already running"
         return 0
     fi
-    install -d -m 0755 -o "$USER" -g "$GROUP" "$(dirname "$PIDFILE")" || return 1
+    install -d -m 0755 -o root -g root "$(dirname "$PIDFILE")" || return 1
     "$SSD" --start --quiet --background --make-pidfile \
         --pidfile "$PIDFILE" --chuid "$USER:$GROUP" \
         --exec "$DAEMON" -- --config "$CONFIG" || return 1

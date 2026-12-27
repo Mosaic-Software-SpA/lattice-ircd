@@ -18,7 +18,7 @@ pkgbase = lattice-ircd-bin
 	source = lattice-ircd.service
 	source = lattice-ircd.sysusers
 	sha256sums = b271364dffa972380f4afb9ed1b0481703ad525190c524bcf651d9ed10f90822
-	sha256sums = e6f0f9a0e59191dcfa96b1aa9c6865fe93a2842d698021a72aedcc41d3b239a5
+	sha256sums = 2dda85e8f8d862e035ac9859a84d2e1999783d0357a09644f9e38ad5335e31fa
 	sha256sums = fc24b933e5d26343405362c677bc82cb24ee5568a8b92727a06a68092429f95c
 
 pkgname = lattice-ircd-bin

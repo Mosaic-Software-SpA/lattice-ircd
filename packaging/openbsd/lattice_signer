@@ -14,6 +14,8 @@ daemon="/usr/local/bin/lattice-signer"
 config="/etc/lattice-registrar/signer.toml"
 daemon_flags="--config ${config} serve"
 daemon_user="_lattice_signer"
+socket_dir="/var/run/lattice-registrar"
+socket_group="_lattice_registrar"
 daemon_logger="daemon.info"
 rc_bg="YES"
 
@@ -28,7 +30,9 @@ rc_pre() {
 		echo "lattice_signer: ${config} is not readable" >&2
 		return 1
 	fi
-	return 0
+	# /var/run is cleared at boot, so the socket directory is recreated on
+	# every start: owned by the signer, connectable by the web group.
+	install -d -o "${daemon_user}" -g "${socket_group}" -m 2750 "${socket_dir}"
 }
 
 rc_cmd "$1"

@@ -1,8 +1,9 @@
 name: reproducible
 
+# Release tags reach this workflow through aur-bin, which publishes only after
+# it passes.
 on:
-  push:
-    tags: ['v*']
+  workflow_call:
   workflow_dispatch:
 
 permissions:

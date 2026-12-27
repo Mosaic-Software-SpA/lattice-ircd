@@ -91,7 +91,11 @@ The service users are `lattice-signer`/`lattice-registrar` on Linux and
 `_lattice_signer`/`_lattice_registrar` on OpenBSD. The signer unit has
 `PrivateNetwork=true` and only `AF_UNIX`; the web unit binds loopback and
 terminates public TLS in relayd/nginx/Caddy. Install
+`packaging/sysusers/lattice-registrar.conf` for the service accounts and
 `packaging/tmpfiles/lattice-registrar.conf` for the shared socket directory.
+On systemd hosts the units confine state to `/var/lib/lattice-signer` and
+`/var/lib/lattice-registrar` and the socket to `/run/lattice-registrar`; the
+`/var/db` and `/var/run` paths in the table are the OpenBSD layout.
 
 ```bash
 # Linux
@@ -225,8 +229,8 @@ service ircd status
 
 The unit runs the server through `daemon(8)`, drops to the `ircd` user, writes
 `/var/run/ircd.pid`, and sends output to syslog with tag `ircd` at `notice`
-priority. Override `ircd_flags` in `/etc/rc.conf` if needed. `service ircd
-reload` intentionally fails and points at the authenticated `REHASH` command.
+priority. Set `ircd_config` in `/etc/rc.conf` to use another configuration
+file; `ircd_flags` would be passed to `daemon(8)`. `service ircd reload` intentionally fails and points at the authenticated `REHASH` command.
 FreeBSD 15.1 base OpenSSL 3.5 already provides ML-DSA, so the default
 `/usr/bin/openssl` is sufficient for `ircd-cert`.
 

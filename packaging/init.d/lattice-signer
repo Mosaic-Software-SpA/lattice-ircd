@@ -17,6 +17,9 @@ CONFIG=/etc/lattice-registrar/signer.toml
 USER=lattice-signer
 GROUP=lattice-registrar
 PIDFILE=/run/lattice-signer/lattice-signer.pid
+# Shared with the web service: the signer owns it, the web group may connect.
+SOCKET_DIR=/run/lattice-registrar
+SOCKET_GROUP=lattice-registrar
 RUST_LOG=${RUST_LOG:-registrar=info,warn}
 export RUST_LOG
 
@@ -66,7 +69,10 @@ do_start() {
         echo "lattice-signer is already running"
         return 0
     fi
-    install -d -m 0755 -o "$USER" -g "$GROUP" "$(dirname "$PIDFILE")" || return 1
+    # start-stop-daemon writes the pidfile as root; a root-owned directory
+    # keeps the service user from pointing it at another process.
+    install -d -m 0755 -o root -g root "$(dirname "$PIDFILE")" || return 1
+    install -d -m 2750 -o "$USER" -g "$SOCKET_GROUP" "$SOCKET_DIR" || return 1
     "$SSD" --start --quiet --background --make-pidfile \
         --pidfile "$PIDFILE" --chuid "$USER:$GROUP" \
         --exec "$DAEMON" -- --config "$CONFIG" serve || return 1

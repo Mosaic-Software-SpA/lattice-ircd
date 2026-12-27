@@ -28,7 +28,7 @@ PrivateNetwork=true
 RestrictAddressFamilies=AF_UNIX
 
 # State: the account database and the setgid runtime socket directory. The CA
-# directory is writable because OpenSSL maintains ca.srl there; ca-key.pem is
+# directory is writable because issuing writes a short-lived extension file there; ca-key.pem is
 # still 0600 and owned by this user.
 StateDirectory=lattice-signer
 StateDirectoryMode=0700

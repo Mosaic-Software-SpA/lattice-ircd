@@ -26,7 +26,7 @@ source=("lattice-ircd-$pkgver-$CARCH.tar.gz::https://github.com/$_github_repo/re
         "lattice-ircd.service"
         "lattice-ircd.sysusers")
 sha256sums=('b271364dffa972380f4afb9ed1b0481703ad525190c524bcf651d9ed10f90822'
-            'e6f0f9a0e59191dcfa96b1aa9c6865fe93a2842d698021a72aedcc41d3b239a5'
+            '2dda85e8f8d862e035ac9859a84d2e1999783d0357a09644f9e38ad5335e31fa'
             'fc24b933e5d26343405362c677bc82cb24ee5568a8b92727a06a68092429f95c')
 
 check() {
