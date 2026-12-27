@@ -3,7 +3,9 @@
 //! Every listener built from this module enforces:
 //! - TLS 1.3 only;
 //! - `X25519MLKEM768` as the only key-exchange group;
-//! - mutual TLS with an ML-DSA client certificate signed by the configured CA;
+//! - mutual TLS with an ML-DSA-65 client certificate signed by the configured CA;
+//! - ML-DSA-65 as the only signature algorithm, for certificate chains and for
+//!   handshake signatures, on both the server and the client side;
 //! - no TLS 1.3 session tickets and no 0-RTT early data.
 //!
 //! Certificate and key loading accepts PEM, including PKCS#8 ML-DSA keys.
@@ -23,11 +25,58 @@ pub const TLS13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version:
 ///
 /// Removing every other key-exchange group makes a downgrade to a classical
 /// group impossible even if a peer offers one.
+///
+/// Signature verification is narrowed the same way: only ML-DSA-65 is
+/// accepted, both for certificate chain signatures and for the handshake
+/// `CertificateVerify`. A classical or differently-sized ML-DSA credential is
+/// refused even when the trusted CA issued it.
 #[must_use]
 pub fn post_quantum_provider() -> rustls::crypto::CryptoProvider {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    provider.signature_verification_algorithms =
+        mldsa65_only(provider.signature_verification_algorithms);
     provider
+}
+
+/// Narrow a provider's verification algorithms to ML-DSA-65.
+///
+/// Fails closed: if the provider has no ML-DSA-65 entry, the result is empty
+/// and every handshake is refused.
+fn mldsa65_only(
+    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
+) -> rustls::crypto::WebPkiSupportedAlgorithms {
+    let position = algorithms
+        .mapping
+        .iter()
+        .position(|(scheme, _)| *scheme == rustls::SignatureScheme::ML_DSA_65);
+    let mapping = position
+        .and_then(|index| algorithms.mapping.get(index..=index))
+        .unwrap_or(&[]);
+    let all = mapping.first().map_or(&[][..], |(_, verifiers)| *verifiers);
+    rustls::crypto::WebPkiSupportedAlgorithms { all, mapping }
+}
+
+/// Load a private key and require it to be an ML-DSA-65 signing key.
+fn load_mldsa65_signing_key(
+    provider: &rustls::crypto::CryptoProvider,
+    path: &Path,
+) -> Result<PrivateKeyDer<'static>> {
+    let key = load_private_key(path)?;
+    let signing_key = provider
+        .key_provider
+        .load_private_key(key.clone_key())
+        .with_context(|| format!("unsupported private key in {}", path.display()))?;
+    if signing_key
+        .choose_scheme(&[rustls::SignatureScheme::ML_DSA_65])
+        .is_none()
+    {
+        bail!(
+            "the private key in {} is not an ML-DSA-65 key",
+            path.display()
+        );
+    }
+    Ok(key)
 }
 
 /// Load one or more PEM certificates from `path`.
@@ -84,13 +133,15 @@ pub fn load_root_store(path: &Path) -> Result<RootCertStore> {
 /// # Errors
 ///
 /// Returns an error when the certificates, key, or CA bundle cannot be loaded,
-/// or when the server credential and key do not match.
+/// when the key is not ML-DSA-65, or when the server credential and key do not
+/// match.
 pub fn server_config(
     certificate_path: &Path,
     key_path: &Path,
     client_ca_path: &Path,
 ) -> Result<ServerConfig> {
     let provider = Arc::new(post_quantum_provider());
+    let key = load_mldsa65_signing_key(&provider, key_path)?;
     let roots = Arc::new(load_root_store(client_ca_path)?);
     let verifier =
         rustls::server::WebPkiClientVerifier::builder_with_provider(roots, provider.clone())
@@ -101,10 +152,7 @@ pub fn server_config(
         .with_protocol_versions(TLS13_ONLY)
         .context("TLS 1.3 configuration failed")?
         .with_client_cert_verifier(verifier)
-        .with_single_cert(
-            load_certificates(certificate_path)?,
-            load_private_key(key_path)?,
-        )
+        .with_single_cert(load_certificates(certificate_path)?, key)
         .context("server certificate and private key do not match")?;
 
     // A fresh PQ handshake for every connection: no resumption, no 0-RTT.
@@ -121,20 +169,20 @@ pub fn server_config(
 /// # Errors
 ///
 /// Returns an error when the client certificate, key, or CA bundle cannot be
-/// loaded, or when the client credential and key do not match.
+/// loaded, when the key is not ML-DSA-65, or when the client credential and
+/// key do not match.
 pub fn client_config(
     certificate_path: &Path,
     key_path: &Path,
     ca_path: &Path,
 ) -> Result<ClientConfig> {
-    let mut config = ClientConfig::builder_with_provider(Arc::new(post_quantum_provider()))
+    let provider = Arc::new(post_quantum_provider());
+    let key = load_mldsa65_signing_key(&provider, key_path)?;
+    let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(TLS13_ONLY)
         .context("TLS 1.3 configuration failed")?
         .with_root_certificates(load_root_store(ca_path)?)
-        .with_client_auth_cert(
-            load_certificates(certificate_path)?,
-            load_private_key(key_path)?,
-        )
+        .with_client_auth_cert(load_certificates(certificate_path)?, key)
         .context("client certificate and private key do not match")?;
 
     config.resumption = rustls::client::Resumption::disabled();
@@ -168,4 +216,31 @@ pub fn certificate_fingerprint_hex(certificate: &CertificateDer<'_>) -> String {
 #[must_use]
 pub fn is_revoked(revoked: &[[u8; 32]], fingerprint: &[u8; 32]) -> bool {
     revoked.iter().any(|candidate| candidate == fingerprint)
+}
+
+/// Return whether any certificate of a presented chain is revoked.
+///
+/// An intermediate that is needed to reach the trusted CA must be sent by the
+/// client, so checking the presented chain covers it.
+#[must_use]
+pub fn chain_is_revoked(revoked: &[[u8; 32]], chain: &[[u8; 32]]) -> bool {
+    chain
+        .iter()
+        .any(|fingerprint| is_revoked(revoked, fingerprint))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::chain_is_revoked;
+
+    #[test]
+    fn a_chain_is_revoked_when_any_certificate_in_it_is_revoked() {
+        let (leaf, intermediate, other) = ([1; 32], [2; 32], [3; 32]);
+        let chain = [leaf, intermediate];
+        assert!(chain_is_revoked(&[leaf], &chain));
+        assert!(chain_is_revoked(&[other, intermediate], &chain));
+        assert!(!chain_is_revoked(&[other], &chain));
+        assert!(!chain_is_revoked(&[], &chain));
+        assert!(!chain_is_revoked(&[leaf], &[]));
+    }
 }

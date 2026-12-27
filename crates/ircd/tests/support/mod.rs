@@ -124,6 +124,23 @@ impl TestCerts {
         self.client_key_named("alice")
     }
 
+    /// Issue an extra credential under the test CA with an arbitrary key
+    /// algorithm, given as `openssl genpkey` arguments. Used to prove that
+    /// credentials other than ML-DSA-65 are refused.
+    pub fn issue_with_key(&self, stem: &str, server: bool, key_arguments: &[&str]) {
+        let root = self.dir.path();
+        let name = if server { "localhost" } else { stem };
+        issue_with_key(
+            root,
+            &self.ca(),
+            &root.join("ca-key.pem"),
+            name,
+            stem,
+            server,
+            key_arguments,
+        );
+    }
+
     pub fn client_cert_named(&self, name: &str) -> PathBuf {
         self.dir.path().join(format!("{name}.pem"))
     }
@@ -134,13 +151,35 @@ impl TestCerts {
 }
 
 fn issue(root: &Path, ca: &Path, ca_key: &Path, name: &str, stem: &str, server: bool) {
+    issue_with_key(
+        root,
+        ca,
+        ca_key,
+        name,
+        stem,
+        server,
+        &["-algorithm", "ML-DSA-65"],
+    );
+}
+
+fn issue_with_key(
+    root: &Path,
+    ca: &Path,
+    ca_key: &Path,
+    name: &str,
+    stem: &str,
+    server: bool,
+    key_arguments: &[&str],
+) {
     let key = root.join(format!("{stem}-key.pem"));
     let csr = root.join(format!("{stem}.csr"));
     let ext = root.join(format!("{stem}.ext"));
     let cert = root.join(format!("{stem}.pem"));
 
     run(Command::new("openssl")
-        .args(["genpkey", "-algorithm", "ML-DSA-65", "-out"])
+        .arg("genpkey")
+        .args(key_arguments)
+        .arg("-out")
         .arg(&key));
     run(Command::new("openssl")
         .args(["req", "-new", "-key"])
@@ -298,6 +337,26 @@ impl TestServer {
     }
 
     /// Wait for the server to exit on its own and report whether it did so.
+    /// Ask the runtime to stop, as SIGTERM would.
+    #[allow(dead_code)]
+    pub fn request_shutdown(&mut self) {
+        if let Some(shutdown) = &self.shutdown {
+            let _ = shutdown.send(true);
+        }
+    }
+
+    /// Wait for the runtime to end and return how it ended: `Some(Ok(()))`
+    /// for a clean stop, `Some(Err(text))` when it reported a failure, and
+    /// `None` when it did not stop in time.
+    #[allow(dead_code)]
+    pub async fn exit_result(mut self) -> Option<Result<(), String>> {
+        let task = self.task.take()?;
+        match timeout(Duration::from_secs(5), task).await {
+            Ok(Ok(result)) => Some(result.map_err(|error| format!("{error:#}"))),
+            _ => None,
+        }
+    }
+
     pub async fn wait_for_exit(mut self) -> bool {
         let Some(task) = self.task.take() else {
             return false;
@@ -417,6 +476,24 @@ impl TestClient {
             .unwrap_or_default()
     }
 
+    /// Read until the server closes the connection and return the lines seen.
+    ///
+    /// A timeout is a failure: this proves that the server closed the socket.
+    pub async fn lines_until_closed(&mut self) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        loop {
+            while let Some(line) = self.take_line() {
+                lines.push(line);
+            }
+            match timeout(Duration::from_secs(5), self.stream.read(&mut buffer)).await {
+                Ok(Ok(0)) | Ok(Err(_)) => return lines,
+                Ok(Ok(count)) => self.buffer.extend_from_slice(&buffer[..count]),
+                Err(_) => panic!("the server did not close the connection: {lines:?}"),
+            }
+        }
+    }
+
     /// Collect every line that arrives within `duration`.
     pub async fn lines_for(&mut self, duration: Duration) -> Vec<String> {
         let deadline = tokio::time::Instant::now() + duration;
@@ -434,25 +511,6 @@ impl TestClient {
                 Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
                 Ok(Ok(count)) => self.buffer.extend_from_slice(&buffer[..count]),
             }
-        }
-        lines
-    }
-
-    /// Collect lines until the peer closes the connection.
-    pub async fn lines_until_eof(&mut self) -> Vec<String> {
-        let mut lines = Vec::new();
-        loop {
-            while let Some(line) = self.take_line() {
-                lines.push(line);
-            }
-            let mut buffer = [0_u8; 4096];
-            match timeout(Duration::from_secs(5), self.stream.read(&mut buffer)).await {
-                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-                Ok(Ok(count)) => self.buffer.extend_from_slice(&buffer[..count]),
-            }
-        }
-        while let Some(line) = self.take_line() {
-            lines.push(line);
         }
         lines
     }

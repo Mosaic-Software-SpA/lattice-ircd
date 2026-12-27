@@ -12,6 +12,11 @@ struct Cli {
     /// Path to the TOML configuration file.
     #[arg(long, short, default_value = "ircd.toml")]
     config: PathBuf,
+
+    /// Check that a running server accepts connections on every configured
+    /// listener, then exit: status 0 when it does, non-zero when it does not.
+    #[arg(long)]
+    healthcheck: bool,
 }
 
 #[tokio::main]
@@ -25,5 +30,8 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(filter)
         .init();
     let cli = Cli::parse();
+    if cli.healthcheck {
+        return ircd::healthcheck(&cli.config).await;
+    }
     ircd::run(cli.config).await
 }

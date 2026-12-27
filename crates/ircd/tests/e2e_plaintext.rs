@@ -152,14 +152,26 @@ email = "admin@test"
     let server = tokio::spawn(ircd::run_with_shutdown(config, shutdown_rx));
 
     let mut stream = connect_plain(port).await;
-    stream.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
-    let mut buffer = [0_u8; 64];
-    let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buffer)).await;
-    if let Ok(Ok(count)) = read {
-        let text = String::from_utf8_lossy(&buffer[..count]);
+    // Speak plaintext IRC to the TLS listener. It must never answer in IRC
+    // and must close the connection; a timeout is a failure.
+    stream
+        .write_all(b"NICK mallory\r\nUSER mallory 0 * :m\r\nPING x\r\n")
+        .await
+        .unwrap();
+    let mut received = Vec::new();
+    let mut buffer = [0_u8; 256];
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buffer)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => break,
+            Ok(Ok(count)) => received.extend_from_slice(&buffer[..count]),
+            Err(_) => panic!("the TLS listener kept a plaintext connection open"),
+        }
+    }
+    let text = String::from_utf8_lossy(&received);
+    for forbidden in [" 001 ", "PONG", "mallory", "NOTICE", "ERROR"] {
         assert!(
-            !text.contains(" 001 "),
-            "a plaintext client completed a TLS session: {text}"
+            !text.contains(forbidden),
+            "the TLS listener answered a plaintext client in IRC: {text:?}"
         );
     }
 
