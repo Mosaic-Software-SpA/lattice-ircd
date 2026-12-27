@@ -231,7 +231,9 @@ pub fn chain_is_revoked(revoked: &[[u8; 32]], chain: &[[u8; 32]]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::chain_is_revoked;
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
 
     #[test]
     fn a_chain_is_revoked_when_any_certificate_in_it_is_revoked() {
@@ -242,5 +244,108 @@ mod tests {
         assert!(!chain_is_revoked(&[other], &chain));
         assert!(!chain_is_revoked(&[], &chain));
         assert!(!chain_is_revoked(&[leaf], &[]));
+    }
+
+    /// A file holding `contents`, and the directory that keeps it alive.
+    fn file(contents: &[u8]) -> (tempfile::TempDir, std::path::PathBuf) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("input.pem");
+        std::fs::write(&path, contents).unwrap();
+        (directory, path)
+    }
+
+    const NOT_A_CERTIFICATE: &[u8] =
+        b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+
+    #[test]
+    fn files_without_a_usable_certificate_are_refused() {
+        for (contents, reason) in [
+            (&b""[..], "no certificates found"),
+            (b"plain text", "no certificates found"),
+            (b"\xff\0\xfe", "no certificates found"),
+            (
+                b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+                "no certificates found",
+            ),
+            (b"-----BEGIN CERTIFICATE-----\nAAAA\n", "cannot parse"),
+            (
+                b"-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n",
+                "cannot parse",
+            ),
+        ] {
+            let (_directory, path) = file(contents);
+            for error in [
+                load_certificates(&path).unwrap_err(),
+                load_root_store(&path).unwrap_err(),
+            ] {
+                assert!(error.to_string().contains(reason), "{contents:?}: {error}");
+            }
+        }
+        // Well-formed PEM around something that is not a certificate.
+        let (_directory, path) = file(NOT_A_CERTIFICATE);
+        let error = load_root_store(&path).unwrap_err().to_string();
+        assert!(error.contains("invalid CA certificate"), "{error}");
+    }
+
+    #[test]
+    fn files_without_a_usable_private_key_are_refused() {
+        let provider = post_quantum_provider();
+        for contents in [&b""[..], b"plain text", NOT_A_CERTIFICATE] {
+            let (_directory, path) = file(contents);
+            let error = load_private_key(&path).unwrap_err().to_string();
+            assert!(error.contains("cannot load a private key"), "{error}");
+        }
+        let (_directory, path) =
+            file(b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n");
+        let error = load_mldsa65_signing_key(&provider, &path).unwrap_err();
+        assert!(
+            error.to_string().contains("unsupported private key"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn missing_files_are_named_and_never_leave_a_partial_configuration() {
+        let missing = Path::new("/nonexistent/file.pem");
+        for error in [
+            load_certificates(missing).unwrap_err(),
+            load_private_key(missing).unwrap_err(),
+            load_root_store(missing).unwrap_err(),
+            server_config(missing, missing, missing).unwrap_err(),
+            client_config(missing, missing, missing).unwrap_err(),
+        ] {
+            assert!(
+                error.to_string().contains("/nonexistent/file.pem"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_provider_without_mldsa65_verifies_nothing_rather_than_everything() {
+        let none = mldsa65_only(rustls::crypto::WebPkiSupportedAlgorithms {
+            all: &[],
+            mapping: &[],
+        });
+        assert!(none.all.is_empty() && none.mapping.is_empty());
+        let provider = post_quantum_provider();
+        assert_eq!(provider.signature_verification_algorithms.mapping.len(), 1);
+        assert_eq!(provider.kx_groups.len(), 1);
+    }
+
+    #[test]
+    fn fingerprints_differ_for_any_change_and_only_exact_ones_are_revoked() {
+        let fingerprint =
+            |bytes: &[u8]| certificate_fingerprint(&CertificateDer::from(bytes.to_vec()));
+        assert_ne!(fingerprint(b""), fingerprint(b"\0"));
+        assert_ne!(fingerprint(b"a"), fingerprint(b"b"));
+        assert_eq!(
+            certificate_fingerprint_hex(&CertificateDer::from(Vec::new())),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let mut nearly = fingerprint(b"a");
+        nearly[31] ^= 1;
+        assert!(!is_revoked(&[nearly], &fingerprint(b"a")));
+        assert!(!is_revoked(&[], &[0; 32]));
     }
 }

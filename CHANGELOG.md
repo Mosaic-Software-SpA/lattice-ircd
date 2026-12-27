@@ -82,6 +82,14 @@ All notable changes to this project are documented here. The format follows
 - `NAMES` replies (353) separate the channel symbol from the channel name, so
   clients can read the user list. Error and end-of-list replies carry the text
   RFC 2812 specifies, `TRACE` lines are labelled, and 221 starts with `+`.
+- Input quoted in an error reply can no longer shift the fields after it, and an
+  IPv6 host that starts with a colon is sent as `0::1`. Replies never contain
+  CR, LF or NUL, even from the MOTD or the configuration.
+- `INVITE` refuses an invalid channel name (403).
+- The server name must be a well-formed host name (no empty label, no label
+  that starts or ends with a hyphen).
+- The server refuses to start without a `[[listen]]` section, and
+  `--healthcheck` fails for such a configuration.
 - A secret or private channel answers outsiders like one that does not exist.
 - Comma lists in `JOIN`, `PART`, `NAMES` and `WHOIS` are capped; the first
   dropped entry is reported with 407.
