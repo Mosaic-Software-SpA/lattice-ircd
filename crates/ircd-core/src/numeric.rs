@@ -171,6 +171,8 @@ pub fn standard_text(code: u16) -> Option<(usize, &'static str)> {
         ERR_NOORIGIN => (0, "No origin specified"),
         ERR_NORECIPIENT => (0, "No recipient given"),
         ERR_NOTEXTTOSEND => (0, "No text to send"),
+        ERR_NOTOPLEVEL => (1, "No toplevel domain specified"),
+        ERR_WILDTOPLEVEL => (1, "Wildcard in toplevel domain"),
         ERR_UNKNOWNCOMMAND => (1, "Unknown command"),
         ERR_NOMOTD => (0, "MOTD File is missing"),
         ERR_NONICKNAMEGIVEN => (0, "No nickname given"),
@@ -191,6 +193,7 @@ pub fn standard_text(code: u16) -> Option<(usize, &'static str)> {
         ERR_YOUREBANNEDCREEP => (0, "You are banned from this server"),
         ERR_KEYSET => (1, "Channel key already set"),
         ERR_CHANNELISFULL => (1, "Cannot join channel (+l)"),
+        ERR_UNKNOWNMODE => (1, "is unknown mode char to me"),
         ERR_INVITEONLYCHAN => (1, "Cannot join channel (+i)"),
         ERR_BANNEDFROMCHAN => (1, "Cannot join channel (+b)"),
         ERR_BADCHANNELKEY => (1, "Cannot join channel (+k)"),
@@ -207,4 +210,29 @@ pub fn standard_text(code: u16) -> Option<(usize, &'static str)> {
         ERR_USERSDONTMATCH => (0, "Cannot change mode for other users"),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::standard_text;
+
+    #[test]
+    fn standard_text_is_safe_to_send_and_absent_for_unknown_codes() {
+        for code in 0..=u16::MAX {
+            let Some((context, text)) = standard_text(code) else {
+                continue;
+            };
+            assert!((200..=502).contains(&code), "{code}");
+            assert!(context <= 2, "{code}");
+            // The space is what makes the serialiser mark it as trailing text.
+            assert!(text.contains(' '), "{code}: {text}");
+            assert!(
+                text.bytes().all(|byte| (b' '..=b'~').contains(&byte)),
+                "{code}"
+            );
+        }
+        for code in [0, 1, 353, 999, u16::MAX] {
+            assert_eq!(standard_text(code), None, "{code}");
+        }
+    }
 }

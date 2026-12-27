@@ -85,3 +85,81 @@ pub fn verify_password(password: &str, encoded_hash: &str) -> Result<bool, AuthE
         Err(_) => Err(AuthError::MalformedHash),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Hash with chosen costs; the values are cheap unless a test needs more.
+    fn encoded(algorithm: &str, m: u32, t: u32, p: u32) -> String {
+        format!(
+            "${algorithm}$v=19$m={m},t={t},p={p}$c29tZXNhbHRzb21lc2FsdA$\
+             MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE"
+        )
+    }
+
+    #[test]
+    fn an_empty_password_is_never_hashed() {
+        assert_eq!(hash_password(""), Err(AuthError::EmptyPassword));
+    }
+
+    #[test]
+    fn hashes_that_are_malformed_too_weak_or_not_argon2id_are_not_valid() {
+        assert!(is_valid_hash(&encoded("argon2id", 19 * 1024, 2, 1)));
+        let good = encoded("argon2id", 19 * 1024, 2, 1);
+        for bad in [
+            String::new(),
+            "plaintext".to_owned(),
+            "$".to_owned(),
+            "$argon2id$".to_owned(),
+            "5f4dcc3b5aa765d61d8327deb882cf99".to_owned(),
+            "$2b$12$abcdefghijklmnopqrstuv".to_owned(),
+            encoded("argon2i", 19 * 1024, 2, 1),
+            encoded("argon2d", 19 * 1024, 2, 1),
+            encoded("sha256", 19 * 1024, 2, 1),
+            encoded("argon2id", 19 * 1024 - 1, 2, 1),
+            encoded("argon2id", 19 * 1024, 1, 1),
+            encoded("argon2id", 19 * 1024, 2, 0),
+            encoded("argon2id", 0, 0, 0),
+            good.replace("m=19456", "m=99999999999"),
+            good.replace("m=19456", "m=abc"),
+            format!(" {good}"),
+            format!("{good}\n"),
+            format!("{good}\0"),
+            good.replace('$', "\u{ff04}"),
+        ] {
+            assert!(!is_valid_hash(&bad), "{bad:?} must not be accepted");
+        }
+    }
+
+    #[test]
+    fn verification_separates_a_wrong_password_from_a_broken_hash() {
+        let hash = hash_password("correct horse").unwrap();
+        assert_eq!(verify_password("correct horse", &hash), Ok(true));
+        for wrong in [
+            "",
+            "Correct horse",
+            "correct horse ",
+            "correct horse\0",
+            "\u{fffd}",
+        ] {
+            assert_eq!(verify_password(wrong, &hash), Ok(false), "{wrong:?}");
+        }
+        for broken in [
+            "",
+            "correct horse",
+            "$argon2id$",
+            "$argon2id$v=19$m=8,t=1,p=1",
+        ] {
+            assert_ne!(
+                verify_password("correct horse", broken),
+                Ok(true),
+                "{broken:?}"
+            );
+        }
+        assert_eq!(
+            verify_password("x", "not a hash"),
+            Err(AuthError::MalformedHash)
+        );
+    }
+}

@@ -191,16 +191,20 @@ impl Message {
             output.push(b' ');
         }
         output.extend_from_slice(&self.command.as_bytes());
-        let last_index = self.params.len().saturating_sub(1);
-        for (index, parameter) in self.params.iter().enumerate() {
+        if let Some((last, middle)) = self.params.split_last() {
+            for parameter in middle {
+                output.push(b' ');
+                push_middle(&mut output, parameter);
+            }
             output.push(b' ');
-            let needs_colon = index == last_index
-                && (parameter.is_empty() || parameter[0] == b':' || parameter.contains(&b' '));
-            if needs_colon {
+            if last.is_empty() || last[0] == b':' || last.contains(&b' ') {
                 output.push(b':');
             }
-            output.extend_from_slice(parameter);
+            output.extend_from_slice(last);
         }
+        // Text from a client cannot contain these, but the MOTD and the
+        // configuration can. One would end the line early for the receiver.
+        output.retain(|byte| !matches!(byte, 0 | b'\r' | b'\n'));
         output.truncate(MAX_LINE_BYTES);
         output
     }
@@ -222,5 +226,143 @@ impl Message {
     #[must_use]
     pub fn text(&self) -> &[u8] {
         self.params.last().map_or(&[], Vec::as_slice)
+    }
+}
+
+/// Append a parameter that others follow, in a form that stays one parameter.
+///
+/// Error replies quote what the client sent, and an IPv6 host may begin with a
+/// colon. Unchanged, a space, a leading colon or an empty value would shift
+/// every parameter after it.
+fn push_middle(output: &mut Vec<u8>, parameter: &[u8]) {
+    let word = parameter
+        .split(|byte| *byte == b' ')
+        .next()
+        .unwrap_or_default();
+    match word.first() {
+        None => output.push(b'*'),
+        Some(b':') => {
+            output.push(b'0');
+            output.extend_from_slice(word);
+        }
+        Some(_) => output.extend_from_slice(word),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn numeric(params: &[&[u8]]) -> Vec<u8> {
+        let params = params.iter().map(|param| param.to_vec()).collect();
+        Message::with_prefix(b"irc.test".to_vec(), Command::Numeric(403), params).serialize()
+    }
+
+    #[test]
+    fn a_command_is_letters_only_or_exactly_three_digits() {
+        assert_eq!(Command::parse(b"001"), Some(Command::Numeric(1)));
+        assert_eq!(Command::parse(b"999"), Some(Command::Numeric(999)));
+        assert_eq!(
+            Command::parse(b"nIcK"),
+            Some(Command::Named("NICK".to_owned()))
+        );
+        for bad in [
+            &b""[..],
+            b"1",
+            b"12",
+            b"1234",
+            b"1a2",
+            b"NICK1",
+            b"NI-CK",
+            b"NICK\0",
+            b" NICK",
+            b"\xff",
+            b"\xc3\x89",
+            b"-01",
+        ] {
+            assert_eq!(Command::parse(bad), None, "{bad:?}");
+        }
+        assert_eq!(Command::Numeric(7).as_bytes(), b"007");
+    }
+
+    #[test]
+    fn lines_without_a_usable_command_are_refused() {
+        for bad in [
+            &b""[..],
+            b" ",
+            b"\r\n",
+            b":",
+            b": ",
+            b":prefix",
+            b":prefix ",
+            b": NICK a",
+            b":p 12 a",
+            b":p :NICK a",
+            b"\xff\xfe",
+            b"NICK\0 a",
+            b"NICK a\0",
+            b"NICK a\r\nQUIT",
+            b"NICK a\nQUIT",
+            b"NICK a\rQUIT",
+            b"\nNICK a",
+        ] {
+            assert_eq!(Message::parse(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_sixteenth_parameter_is_folded_into_the_fifteenth() {
+        let line = [b"X".to_vec(), b" a".repeat(20)].concat();
+        let message = Message::parse(&line).unwrap();
+        assert_eq!(message.params.len(), MAX_PARAMETERS);
+        assert_eq!(message.param(14), Some(&b"a a a a a a"[..]));
+    }
+
+    #[test]
+    fn accessors_return_nothing_for_missing_or_undecodable_parameters() {
+        let message = Message::parse(b"X \xff ok").unwrap();
+        assert_eq!(message.param(2), None);
+        assert_eq!(message.param(usize::MAX), None);
+        assert_eq!(message.param_str(0), None);
+        assert_eq!(message.param_str(1), Some("ok"));
+        assert_eq!(message.param_str(9), None);
+        assert_eq!(message.text(), b"ok");
+        assert_eq!(
+            Message::new(message.command.clone(), Vec::new()).text(),
+            b""
+        );
+    }
+
+    #[test]
+    fn an_echoed_parameter_cannot_shift_the_ones_after_it() {
+        for (echoed, sent) in [
+            (&b""[..], &b"*"[..]),
+            (b" ", b"*"),
+            (b"bad name", b"bad"),
+            (b":x", b"0:x"),
+            (b"::1", b"0::1"),
+        ] {
+            let line = numeric(&[b"alice", echoed, b"No such channel"]);
+            let read = Message::parse(&line).unwrap();
+            assert_eq!(read.params.len(), 3, "{echoed:?}");
+            assert_eq!(read.param(1), Some(sent), "{echoed:?}");
+            assert_eq!(read.param(2), Some(&b"No such channel"[..]));
+        }
+    }
+
+    #[test]
+    fn a_reply_never_contains_a_line_break_or_nul_whatever_it_quotes() {
+        let line = numeric(&[b"a\rb", b"c\nd", b"evil\r\nQUIT\0 :x"]);
+        assert!(
+            !line.iter().any(|byte| matches!(byte, 0 | b'\r' | b'\n')),
+            "{line:?}"
+        );
+        assert!(Message::parse(&line).is_some());
+    }
+
+    #[test]
+    fn an_overlong_reply_is_cut_at_the_line_limit() {
+        let line = numeric(&[b"alice", &[b'x'; 2000]]);
+        assert_eq!(line.len(), MAX_LINE_BYTES);
     }
 }

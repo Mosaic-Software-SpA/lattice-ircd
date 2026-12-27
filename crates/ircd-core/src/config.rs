@@ -387,10 +387,15 @@ fn validate_server_name(name: &str) -> Result<(), ConfigError> {
     if !name.contains('.') {
         return Err(ConfigError::ServerNameWithoutDot);
     }
-    if !name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
-    {
+    let is_label = |label: &str| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    };
+    if !name.split('.').all(is_label) {
         return Err(ConfigError::InvalidServerName);
     }
     Ok(())
@@ -422,5 +427,249 @@ fn hex_value(byte: u8) -> Result<u8, ConfigError> {
         b'a'..=b'f' => Ok(byte - b'a' + 10),
         b'A'..=b'F' => Ok(byte - b'A' + 10),
         _ => Err(ConfigError::InvalidFingerprint),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$\
+                        MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE";
+
+    fn refusal(change: impl FnOnce(&mut Config)) -> Option<ConfigError> {
+        let mut config = Config::default();
+        change(&mut config);
+        config.validate().err()
+    }
+
+    #[test]
+    fn the_default_configuration_is_valid() {
+        assert_eq!(Config::default().validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_server_name_must_be_a_well_formed_host_name() {
+        for good in [
+            "irc.test",
+            "a.b",
+            "irc-1.example.org",
+            "1.2",
+            &format!("{}.x", "a".repeat(61)),
+        ] {
+            assert_eq!(validate_server_name(good), Ok(()), "{good}");
+        }
+        assert_eq!(validate_server_name(""), Err(ConfigError::EmptyServerName));
+        assert_eq!(
+            validate_server_name("localhost"),
+            Err(ConfigError::ServerNameWithoutDot)
+        );
+        assert_eq!(
+            validate_server_name(&format!("{}.x", "a".repeat(62))),
+            Err(ConfigError::ServerNameTooLong)
+        );
+        for bad in [
+            ".",
+            "..",
+            ".irc",
+            "irc.",
+            "a..b",
+            "-a.b",
+            "a-.b",
+            "a.-b",
+            "a b.c",
+            "a:b.c",
+            "a_b.c",
+            "a.b\n",
+            "a.b\0",
+            "\u{e9}.org",
+            "*.org",
+            "a@b.c",
+            "a!b.c",
+        ] {
+            assert_eq!(
+                validate_server_name(bad),
+                Err(ConfigError::InvalidServerName),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn limits_outside_their_range_are_refused_by_name() {
+        type Change = fn(&mut Config);
+        let cases: [(&str, Change); 14] = [
+            ("handshake_timeout_s", |c| c.tls.handshake_timeout_s = 0),
+            ("nick_length", |c| c.limits.nick_length = 0),
+            ("nick_length", |c| c.limits.nick_length = 33),
+            ("channels_per_user", |c| c.limits.channels_per_user = 0),
+            ("masks_per_channel", |c| c.limits.masks_per_channel = 0),
+            ("targets_per_message", |c| c.limits.targets_per_message = 0),
+            ("targets_per_message", |c| c.limits.targets_per_message = 16),
+            ("sendq_bytes", |c| c.limits.sendq_bytes = 4095),
+            ("ping_timeout_s", |c| c.limits.ping_interval_s = 0),
+            ("ping_timeout_s", |c| {
+                c.limits.ping_timeout_s = c.limits.ping_interval_s
+            }),
+            ("ping_timeout_s", |c| c.limits.ping_interval_s = u64::MAX),
+            ("ping_timeout_s", |c| c.limits.ping_timeout_s = 0),
+            ("registration_timeout_s", |c| {
+                c.limits.registration_timeout_s = 0
+            }),
+            ("max_connections_per_ip", |c| {
+                c.access.max_connections_per_ip = 0
+            }),
+        ];
+        for (name, change) in cases {
+            assert_eq!(
+                refusal(change),
+                Some(ConfigError::InvalidLimit(name)),
+                "{name}"
+            );
+        }
+        assert_eq!(refusal(|c| c.limits.nick_length = 32), None);
+        assert_eq!(refusal(|c| c.limits.sendq_bytes = 4096), None);
+    }
+
+    #[test]
+    fn unusable_flood_settings_are_refused() {
+        for (rate, burst) in [
+            (0.0, 5.0),
+            (-0.0, 5.0),
+            (-1.0, 5.0),
+            (f64::NAN, 5.0),
+            (f64::INFINITY, 5.0),
+            (f64::NEG_INFINITY, 5.0),
+            (0.5, 0.0),
+            (0.5, 0.99),
+            (0.5, -1.0),
+            (0.5, f64::NAN),
+            (0.5, f64::INFINITY),
+        ] {
+            let error = refusal(|c| {
+                c.flood.rate_per_second = rate;
+                c.flood.burst = burst;
+            });
+            assert_eq!(error, Some(ConfigError::InvalidFlood), "{rate} {burst}");
+        }
+    }
+
+    #[test]
+    fn combinations_that_weaken_security_are_refused() {
+        let listener = ListenerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 6697,
+            tls: true,
+            cert_file: Some("c".into()),
+            key_file: Some("k".into()),
+            client_ca_file: Some("a".into()),
+        };
+        let with = |change: fn(&mut ListenerConfig)| {
+            let mut listener = listener.clone();
+            change(&mut listener);
+            refusal(|c| c.listeners = vec![listener])
+        };
+        assert_eq!(with(|_| {}), None);
+        assert_eq!(with(|l| l.host.clear()), Some(ConfigError::InvalidListener));
+        assert_eq!(with(|l| l.port = 0), Some(ConfigError::InvalidListener));
+        assert_eq!(
+            with(|l| l.cert_file = None),
+            Some(ConfigError::MissingTlsMaterial)
+        );
+        assert_eq!(
+            with(|l| l.key_file = None),
+            Some(ConfigError::MissingTlsMaterial)
+        );
+        assert_eq!(
+            with(|l| l.client_ca_file = None),
+            Some(ConfigError::MissingTlsMaterial)
+        );
+        assert_eq!(
+            with(|l| l.tls = false),
+            Some(ConfigError::PlaintextNotAllowed)
+        );
+        assert_eq!(
+            refusal(|c| c.tls.require_client_cert = false),
+            Some(ConfigError::ClientCertificatesRequired)
+        );
+        assert_eq!(
+            refusal(|c| c.access.allow.clear()),
+            Some(ConfigError::EmptyAllowList)
+        );
+        assert_eq!(
+            refusal(|c| c.tls.revoked_fingerprints = vec!["zz".to_owned()]),
+            Some(ConfigError::InvalidFingerprint)
+        );
+    }
+
+    #[test]
+    fn incomplete_operators_weak_hashes_and_a_missing_contact_are_refused() {
+        let operator = |name: &str, mask: &str, hash: &str| OperatorConfig {
+            name: name.to_owned(),
+            host_mask: mask.to_owned(),
+            password_hash: hash.to_owned(),
+        };
+        assert_eq!(
+            refusal(|c| c.operators = vec![operator("a", "*", HASH)]),
+            None
+        );
+        for bad in [
+            operator("", "*", HASH),
+            operator("a", "", HASH),
+            operator("a", "*", ""),
+            operator("a", "*", "hunter2"),
+        ] {
+            assert_eq!(
+                refusal(|c| c.operators = vec![operator("ok", "*", HASH), bad]),
+                Some(ConfigError::InvalidOperatorHash)
+            );
+        }
+        for hash in ["", "hunter2"] {
+            assert_eq!(
+                refusal(|c| c.server.password_hash = Some(hash.to_owned())),
+                Some(ConfigError::InvalidOperatorHash)
+            );
+        }
+        for email in ["", "admin", "admin.example.org"] {
+            assert_eq!(
+                refusal(|c| c.admin.email = email.to_owned()),
+                Some(ConfigError::InvalidAdminEmail)
+            );
+        }
+    }
+
+    #[test]
+    fn a_fingerprint_is_exactly_64_hexadecimal_digits() {
+        let hex = "aB".repeat(32);
+        assert_eq!(parse_fingerprint(&hex), Ok([0xab; 32]));
+        assert_eq!(parse_fingerprint(&format!("sha256:{hex}")), Ok([0xab; 32]));
+        for bad in [
+            String::new(),
+            "sha256:".to_owned(),
+            "a".repeat(63),
+            "a".repeat(65),
+            format!("SHA256:{hex}"),
+            format!("sha1:{hex}"),
+            format!("sha256:sha256:{hex}"),
+            format!(" {}", "a".repeat(63)),
+            format!("{}\n", "a".repeat(63)),
+            format!("{}g", "a".repeat(63)),
+            format!("{}\u{e9}", "a".repeat(62)),
+            "aa:".repeat(21) + "a",
+        ] {
+            assert_eq!(
+                parse_fingerprint(&bad),
+                Err(ConfigError::InvalidFingerprint),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hexadecimal_digits_are_the_only_accepted_bytes() {
+        for byte in 0..=u8::MAX {
+            let expected = char::from(byte).to_digit(16).map(|digit| digit as u8);
+            assert_eq!(hex_value(byte).ok(), expected, "{byte:#04x}");
+        }
     }
 }
