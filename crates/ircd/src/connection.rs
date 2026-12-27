@@ -221,4 +221,80 @@ mod tests {
         assert_eq!(lines[0].len(), MAX_LINE_BYTES);
         assert_eq!(lines[1], b"NEXT".to_vec());
     }
+
+    #[test]
+    fn framing_does_not_depend_on_how_the_bytes_arrive() {
+        let input = [
+            b"\0\xff\r\n".to_vec(),
+            vec![b'a'; MAX_LINE_BYTES + 1],
+            b"\r".to_vec(),
+            vec![b'b'; MAX_LINE_BYTES],
+            b"\n\n unterminated".to_vec(),
+        ]
+        .concat();
+        let framed = |size: usize| {
+            let mut framer = LineFramer::new();
+            let mut lines = Vec::new();
+            for chunk in input.chunks(size) {
+                framer.push(chunk, &mut lines);
+            }
+            lines
+        };
+        let whole = framed(input.len());
+        assert_eq!(whole.len(), 3, "an unterminated line is not delivered");
+        assert_eq!(whole[1].len(), MAX_LINE_BYTES);
+        for size in [1, 2, 3, 511, 512] {
+            assert_eq!(framed(size), whole, "{size}");
+        }
+    }
+
+    #[test]
+    fn an_endless_line_never_grows_the_buffer() {
+        let mut framer = LineFramer::new();
+        let mut lines = Vec::new();
+        for _ in 0..1000 {
+            framer.push(&[b'x'; 1024], &mut lines);
+        }
+        assert!(lines.is_empty());
+        assert_eq!(framer.buffer.len(), MAX_LINE_BYTES);
+        framer.push(b"", &mut lines);
+        framer.push(b"\nOK\n", &mut lines);
+        assert_eq!(lines[1], b"OK");
+    }
+
+    #[tokio::test]
+    async fn unparseable_lines_are_skipped_and_an_early_close_is_reported() {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let (events_tx, mut events_rx) = mpsc::channel(4);
+        let (_outbound_tx, outbound_rx) = mpsc::channel(4);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        tokio::spawn(serve(server, 7, events_tx, outbound_rx, shutdown_rx));
+        client
+            .write_all(b"123456\r\n:\r\nNICK\0 a\r\n\xff\r\nPING ok\r\nQUIT unfinished")
+            .await
+            .unwrap();
+        drop(client);
+        let Some(Event::Message { message, .. }) = events_rx.recv().await else {
+            panic!("the valid line must arrive");
+        };
+        assert_eq!(message.text(), b"ok");
+        assert!(matches!(
+            events_rx.recv().await,
+            Some(Event::Disconnected { conn: 7 })
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_writer_ends_when_the_peer_is_gone() {
+        let (client, server) = tokio::io::duplex(16);
+        drop(client);
+        let (outbound_tx, outbound_rx) = mpsc::channel(4);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        outbound_tx.send(b"hello".to_vec()).await.unwrap();
+        let writer = write_loop(server, outbound_rx, shutdown_rx);
+        tokio::time::timeout(std::time::Duration::from_secs(5), writer)
+            .await
+            .unwrap();
+        drop(shutdown_tx);
+    }
 }

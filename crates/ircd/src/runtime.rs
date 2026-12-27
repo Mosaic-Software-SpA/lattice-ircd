@@ -271,12 +271,10 @@ const HEALTHCHECK_TIMEOUT: Duration = Duration::from_secs(3);
 /// does not accept a connection in time.
 pub async fn healthcheck(config_path: &Path) -> Result<()> {
     let loaded = config_load::load(config_path)?;
+    // Checking no listener at all would pass; that server is unreachable.
+    ensure_listeners(&loaded.config)?;
     for listener in &loaded.config.listeners {
-        let host = match listener.host.as_str() {
-            "0.0.0.0" => "127.0.0.1",
-            "::" | "[::]" => "::1",
-            other => other,
-        };
+        let host = probe_host(&listener.host);
         let connected = tokio::time::timeout(
             HEALTHCHECK_TIMEOUT,
             tokio::net::TcpStream::connect((host, listener.port)),
@@ -293,6 +291,53 @@ pub async fn healthcheck(config_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A server without a listener runs but can never be reached.
+fn ensure_listeners(config: &Config) -> Result<()> {
+    if config.listeners.is_empty() {
+        anyhow::bail!("no listeners are configured; add at least one [[listen]] section");
+    }
+    Ok(())
+}
+
+/// Where to reach a listener bound to `host`: a wildcard address is probed
+/// over loopback.
+fn probe_host(host: &str) -> &str {
+    match host {
+        "0.0.0.0" => "127.0.0.1",
+        "::" | "[::]" => "::1",
+        other => other,
+    }
+}
+
+/// Turn the way the actor ended into the way the process ends.
+fn exit_outcome(
+    result: std::result::Result<Result<Option<Action>>, tokio::task::JoinError>,
+) -> Result<()> {
+    match result {
+        Ok(Ok(Some(Action::Restart))) => {
+            info!("operator restart");
+            Err(anyhow::anyhow!(
+                "restart requested by an operator; exiting with a failure status \
+                 so the service supervisor starts the server again"
+            ))
+        }
+        Ok(Ok(action)) => {
+            if let Some(action) = action {
+                info!(?action, "operator shutdown");
+            }
+            Ok(())
+        }
+        Ok(Err(error)) => {
+            error!(%error, "actor failed");
+            Err(error.context("the server actor failed"))
+        }
+        Err(error) => {
+            error!(%error, "actor task failed");
+            Err(anyhow::anyhow!("the server actor task failed: {error}"))
+        }
+    }
+}
+
 /// Run the server with an externally controlled shutdown signal.
 ///
 /// This is the testable entry point; [`run`] wraps it with OS signals.
@@ -307,6 +352,7 @@ pub async fn run_with_shutdown(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let loaded = config_load::load(&config_path)?;
+    ensure_listeners(&loaded.config)?;
     let config = loaded.config.clone();
     let now = unix_now();
     let state = ServerState::new(config.clone(), now, loaded.motd.clone())
@@ -350,31 +396,7 @@ pub async fn run_with_shutdown(
     // How the runtime ends decides the process exit status, which is what a
     // supervisor acts on: a clean stop stays stopped, a failure is restarted.
     let outcome = tokio::select! {
-        result = &mut actor => {
-            match result {
-                Ok(Ok(Some(Action::Restart))) => {
-                    info!("operator restart");
-                    Err(anyhow::anyhow!(
-                        "restart requested by an operator; exiting with a failure status \
-                         so the service supervisor starts the server again"
-                    ))
-                }
-                Ok(Ok(action)) => {
-                    if let Some(action) = action {
-                        info!(?action, "operator shutdown");
-                    }
-                    Ok(())
-                }
-                Ok(Err(error)) => {
-                    error!(%error, "actor failed");
-                    Err(error.context("the server actor failed"))
-                }
-                Err(error) => {
-                    error!(%error, "actor task failed");
-                    Err(anyhow::anyhow!("the server actor task failed: {error}"))
-                }
-            }
-        }
+        result = &mut actor => exit_outcome(result),
         _ = shutdown.changed() => {
             info!("shutdown requested");
             // The actor sees the same signal and says goodbye to every client.
@@ -630,8 +652,13 @@ async fn actor_loop(
                     match action {
                         Action::Rehash => match config_load::load(&config_path) {
                             Ok(loaded) => {
+                                if let Err(error) =
+                                    state.apply_config(loaded.config.clone(), loaded.motd)
+                                {
+                                    error!(%error, "rehash failed; keeping the old configuration");
+                                    continue;
+                                }
                                 reload_tls(&tls_slots, &loaded.config);
-                                state.apply_config(loaded.config.clone(), loaded.motd);
                                 (*revocations.write().await).clone_from(&loaded.revocations);
                                 // New handshakes consult the list above; live
                                 // sessions must be removed here.
@@ -804,5 +831,231 @@ mod tests {
         let socket = socket2::SockRef::from(&stream);
         assert!(socket.keepalive().unwrap());
         let _ = client.await.unwrap();
+    }
+
+    #[test]
+    fn only_wildcard_addresses_are_probed_over_loopback() {
+        for (host, probe) in [
+            ("0.0.0.0", "127.0.0.1"),
+            ("::", "::1"),
+            ("[::]", "::1"),
+            ("", ""),
+            ("0.0.0.0 ", "0.0.0.0 "),
+            ("192.0.2.1", "192.0.2.1"),
+        ] {
+            assert_eq!(probe_host(host), probe);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_clean_stop_ends_the_process_with_success() {
+        assert!(exit_outcome(Ok(Ok(None))).is_ok());
+        assert!(exit_outcome(Ok(Ok(Some(Action::Shutdown)))).is_ok());
+        let error = exit_outcome(Ok(Ok(Some(Action::Restart)))).unwrap_err();
+        assert!(error.to_string().contains("restart requested"));
+        let error = exit_outcome(Ok(Err(anyhow::anyhow!("broken")))).unwrap_err();
+        assert_eq!(format!("{error:#}"), "the server actor failed: broken");
+        let task = tokio::spawn(std::future::pending::<Result<Option<Action>>>());
+        task.abort();
+        let error = exit_outcome(task.await).unwrap_err();
+        assert!(error.to_string().contains("actor task failed"));
+    }
+
+    fn tls_listener(port: u16) -> ListenerConfig {
+        ListenerConfig {
+            host: "127.0.0.1".to_owned(),
+            port,
+            tls: true,
+            cert_file: Some("/nonexistent/cert.pem".into()),
+            key_file: Some("/nonexistent/key.pem".into()),
+            client_ca_file: Some("/nonexistent/ca.pem".into()),
+        }
+    }
+
+    #[test]
+    fn a_tls_listener_without_all_its_material_has_no_configuration() {
+        type Change = fn(&mut ListenerConfig);
+        let cases: [(&str, Change); 4] = [
+            ("cert_file", |l| l.cert_file = None),
+            ("key_file", |l| l.key_file = None),
+            ("client_ca_file", |l| l.client_ca_file = None),
+            ("/nonexistent/key.pem", |_| {}),
+        ];
+        for (missing, change) in cases {
+            let mut listener = tls_listener(6697);
+            change(&mut listener);
+            let error = format!("{:#}", listener_tls_config(&listener).unwrap_err());
+            assert!(error.contains(missing), "{error}");
+        }
+    }
+
+    async fn write_config(contents: &str) -> (tempfile::TempDir, PathBuf) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ircd.toml");
+        std::fs::write(&path, contents).unwrap();
+        (directory, path)
+    }
+
+    async fn start_error(contents: &str) -> String {
+        let (_directory, path) = write_config(contents).await;
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let run = run_with_shutdown(path, shutdown_rx);
+        let ended = timeout(Duration::from_secs(5), run)
+            .await
+            .expect("must fail at once");
+        format!("{:#}", ended.unwrap_err())
+    }
+
+    #[tokio::test]
+    async fn a_server_that_cannot_serve_anybody_refuses_to_start() {
+        let nobody = start_error("[server]\nname = \"irc.test\"\n").await;
+        assert!(nobody.contains("no listeners"), "{nobody}");
+
+        let taken = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let plaintext = |host: &str| {
+            format!(
+                "[tls]\nallow_insecure_plaintext = true\n[[listen]]\nhost = \"{host}\"\nport = {port}\n"
+            )
+        };
+        let busy = start_error(&plaintext("127.0.0.1")).await;
+        assert!(busy.contains("cannot bind 127.0.0.1"), "{busy}");
+        let foreign = start_error(&plaintext("192.0.2.1")).await;
+        assert!(foreign.contains("cannot bind 192.0.2.1"), "{foreign}");
+    }
+
+    #[tokio::test]
+    async fn a_configuration_without_listeners_is_never_healthy() {
+        let (_directory, path) = write_config("[server]\nname = \"irc.test\"\n").await;
+        let error = healthcheck(&path).await.unwrap_err();
+        assert!(error.to_string().contains("no listeners"), "{error}");
+    }
+
+    #[test]
+    fn output_for_a_missing_or_full_connection_is_dropped_and_the_slow_one_closed() {
+        let mut config = Config::default();
+        config.flood.enabled = false;
+        let mut state = ServerState::new(config, 0, Vec::new()).unwrap();
+        state.connect(1, "192.0.2.1", true, None, 0).unwrap();
+        let (outbound, _receiver) = mpsc::channel(1);
+        let (shutdown, _shutdown_rx) = watch::channel(false);
+        let mut handles = HashMap::from([(1, ConnHandle { outbound, shutdown })]);
+        state.raw_line(99, b"nobody".to_vec());
+        flush(&mut state, &handles);
+        assert!(!state.should_close(1));
+        state.raw_line(1, b"fits".to_vec());
+        state.raw_line(1, b"does not".to_vec());
+        pump(&mut state, &mut handles, 0);
+        assert!(handles.is_empty() && state.connection(1).is_none());
+    }
+
+    fn slot(port: u16) -> TlsSlot {
+        let provider = Arc::new(tls::post_quantum_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(tls::TLS13_ONLY)
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(rustls::server::ResolvesServerCertUsingSni::new()));
+        TlsSlot {
+            host: "127.0.0.1".to_owned(),
+            port,
+            current: Arc::new(Mutex::new(Arc::new(config))),
+        }
+    }
+
+    #[test]
+    fn a_reload_with_missing_or_broken_material_keeps_the_running_tls_configuration() {
+        let slot = slot(6697);
+        let before = slot.load();
+        let plaintext = ListenerConfig {
+            tls: false,
+            ..tls_listener(6697)
+        };
+        for listeners in [
+            vec![],
+            vec![tls_listener(6698)],
+            vec![plaintext],
+            vec![tls_listener(6697)],
+        ] {
+            let config = Config {
+                listeners,
+                ..Config::default()
+            };
+            reload_tls(std::slice::from_ref(&slot), &config);
+            assert!(Arc::ptr_eq(&before, &slot.load()));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_actor_ignores_unknown_connections_and_survives_a_failed_rehash() {
+        let mut config = Config::default();
+        config.flood.enabled = false;
+        config.operators = vec![ircd_core::config::OperatorConfig {
+            name: "root".to_owned(),
+            host_mask: "*".to_owned(),
+            password_hash: ircd_core::auth::hash_password("secret").unwrap(),
+        }];
+        let state = ServerState::new(config, unix_now(), Vec::new()).unwrap();
+        let (events_tx, events_rx) = mpsc::channel(8);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let actor = tokio::spawn(actor_loop(
+            state,
+            events_rx,
+            shutdown_rx,
+            "/nonexistent/ircd.toml".into(),
+            Arc::new(RwLock::new(Vec::new())),
+            Vec::new(),
+        ));
+        let message = |conn, line: &str| Event::Message {
+            conn,
+            message: ircd_core::message::Message::parse(line.as_bytes()).unwrap(),
+        };
+        events_tx.send(message(99, "PING x")).await.unwrap();
+        events_tx
+            .send(Event::Disconnected { conn: 99 })
+            .await
+            .unwrap();
+
+        let (outbound, mut outbound_rx) = mpsc::channel(64);
+        let (shutdown, _conn_shutdown) = watch::channel(false);
+        events_tx
+            .send(Event::Connected {
+                conn: 1,
+                peer_host: "192.0.2.1".to_owned(),
+                tls: true,
+                fingerprint: None,
+                outbound,
+                shutdown,
+            })
+            .await
+            .unwrap();
+        for line in [
+            "NICK alice",
+            "USER alice 0 * :alice",
+            "OPER root secret",
+            "REHASH",
+            "PING still-here",
+        ] {
+            events_tx.send(message(1, line)).await.unwrap();
+        }
+        let mut lines = Vec::new();
+        while !lines
+            .last()
+            .is_some_and(|line: &String| line.ends_with("still-here"))
+        {
+            let line = timeout(Duration::from_secs(5), outbound_rx.recv()).await;
+            lines.push(String::from_utf8(line.unwrap().unwrap()).unwrap());
+        }
+        assert!(
+            lines.iter().any(|line| line.contains(" 382 alice ")),
+            "{lines:?}"
+        );
+        // Losing every event source is a clean end, not a hang.
+        drop(events_tx);
+        let ended = timeout(Duration::from_secs(5), actor)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ended.unwrap().is_none());
     }
 }

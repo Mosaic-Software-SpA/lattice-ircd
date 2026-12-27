@@ -929,6 +929,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "sha2",
+ "tempfile",
 ]
 
 [[package]]
