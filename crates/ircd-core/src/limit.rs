@@ -29,3 +29,23 @@ pub const MAX_USERNAME_LENGTH: usize = 64;
 
 /// Maximum length of a client-supplied real name.
 pub const MAX_REALNAME_LENGTH: usize = 128;
+
+/// Maximum WHOWAS entries kept for one nickname.
+pub const MAX_HISTORY_PER_NICK: usize = 10;
+
+/// Maximum number of distinct nicknames with WHOWAS history.
+///
+/// Nickname changes are client-driven, so the history is a bounded cache: when
+/// it is full the nickname whose newest entry is oldest is evicted.
+pub const MAX_HISTORY_NICKS: usize = 4096;
+
+/// Seconds after the last failure for which an OPER failure count is kept.
+pub const OPER_FAILURE_RETENTION_S: u64 = 3600;
+
+/// Maximum mode changes applied from one MODE command.
+pub const MAX_MODE_CHANGES: usize = 12;
+
+/// Entries processed from one comma-separated list (JOIN, PART, NAMES, WHOIS).
+///
+/// The configured channels-per-user limit applies instead when it is higher.
+pub const MAX_LIST_ITEMS: usize = 20;

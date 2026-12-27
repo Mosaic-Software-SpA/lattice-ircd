@@ -132,3 +132,54 @@ fn revoked_fingerprints_accept_the_sha256_prefix_and_reject_bad_hex() {
     assert!(parse_fingerprint("sha256:xyz").is_err());
     assert!(parse_fingerprint("deadbeef").is_err());
 }
+
+#[test]
+fn flood_parameters_must_be_finite_positive_numbers() {
+    for (rate, burst) in [
+        (f64::NAN, 5.0),
+        (2.0, f64::NAN),
+        (f64::INFINITY, 5.0),
+        (2.0, f64::INFINITY),
+        (0.0, 5.0),
+        (-1.0, 5.0),
+        (2.0, 0.5),
+    ] {
+        let mut config = Config::default();
+        config.flood.rate_per_second = rate;
+        config.flood.burst = burst;
+        assert!(
+            config.validate().is_err(),
+            "rate {rate} with burst {burst} was accepted"
+        );
+    }
+    let mut config = Config::default();
+    config.flood.rate_per_second = 0.5;
+    config.flood.burst = 1.0;
+    config.validate().unwrap();
+}
+
+#[test]
+fn toml_nan_and_infinity_are_refused_for_flood_control() {
+    for value in ["nan", "inf", "-inf"] {
+        let toml = format!("[flood]\nrate_per_second = {value}\n");
+        assert!(parse_and_validate(&toml).is_err(), "{value} was accepted");
+    }
+}
+
+#[test]
+fn an_empty_allow_list_is_refused_instead_of_admitting_everyone() {
+    let mut config = Config::default();
+    config.access.allow.clear();
+    assert!(config.validate().is_err());
+    assert!(parse_and_validate("[access]\nallow = []\n").is_err());
+    // Leaving the key out keeps the documented default of "*".
+    let config = parse_and_validate("[access]\nmax_connections_per_ip = 3\n").unwrap();
+    assert_eq!(config.access.allow, vec!["*".to_owned()]);
+}
+
+/// Parse a fragment on top of the defaults and validate it, as loading does.
+fn parse_and_validate(fragment: &str) -> Result<Config, String> {
+    let config: Config = toml::from_str(fragment).map_err(|error| error.to_string())?;
+    config.validate().map_err(|error| error.to_string())?;
+    Ok(config)
+}

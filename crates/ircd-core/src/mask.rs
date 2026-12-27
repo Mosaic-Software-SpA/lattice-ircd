@@ -70,3 +70,48 @@ pub fn matches(pattern: &[u8], text: &[u8]) -> bool {
 
     true
 }
+
+/// Match `text` against `pattern` after RFC 1459 case folding of both.
+///
+/// Nicknames, usernames, and hostnames are case-insensitive, so every match of
+/// a mask against a `nick!user@host` identifier must use this form.
+#[must_use]
+pub fn matches_folded(pattern: &[u8], text: &[u8]) -> bool {
+    matches(&crate::casemap::fold(pattern), &crate::casemap::fold(text))
+}
+
+/// Expand a ban-style mask to the canonical `nick!user@host` form.
+///
+/// `nick` becomes `nick!*@*`, `user@host` becomes `*!user@host`, and
+/// `nick!user` becomes `nick!user@*`, so a short mask means what its author
+/// expects instead of never matching.
+#[must_use]
+pub fn canonical_user_mask(mask: &str) -> String {
+    match (mask.find('!'), mask.find('@')) {
+        (Some(_), Some(_)) => mask.to_owned(),
+        (Some(_), None) => format!("{mask}@*"),
+        (None, Some(_)) => format!("*!{mask}"),
+        (None, None) => format!("{mask}!*@*"),
+    }
+}
+
+#[cfg(test)]
+mod canonical_tests {
+    use super::{canonical_user_mask, matches_folded};
+
+    #[test]
+    fn short_masks_are_expanded_and_full_masks_are_left_alone() {
+        assert_eq!(canonical_user_mask("bob"), "bob!*@*");
+        assert_eq!(canonical_user_mask("*@example.org"), "*!*@example.org");
+        assert_eq!(canonical_user_mask("bob!~b"), "bob!~b@*");
+        assert_eq!(canonical_user_mask("bob!~b@host"), "bob!~b@host");
+        assert_eq!(canonical_user_mask(""), "!*@*");
+    }
+
+    #[test]
+    fn folded_matching_ignores_case_including_the_rfc1459_bracket_pairs() {
+        assert!(matches_folded(b"ALICE!*@*", b"alice!~a@host"));
+        assert!(matches_folded(b"nick[a]!*@*", b"NICK{A}!u@h"));
+        assert!(!matches_folded(b"alice!*@*", b"alicia!~a@host"));
+    }
+}

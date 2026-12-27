@@ -223,3 +223,33 @@ fn numeric_command_round_trips() {
     assert_eq!(message.command, Command::Numeric(1));
     assert_eq!(message.serialize(), b":irc.test 001 alice Welcome");
 }
+
+#[test]
+fn parser_rejects_a_carriage_return_or_line_feed_inside_the_line() {
+    // A bare CR relayed to another client can be read there as a line break,
+    // letting a sender smuggle a second command into someone else's stream.
+    assert!(Message::parse(b"PRIVMSG #room :hi\rQUIT :gone").is_none());
+    assert!(Message::parse(b"PRIVMSG #room :hi\nQUIT :gone").is_none());
+    assert!(Message::parse(b"TOPIC #room :a\r\nb").is_none());
+    assert!(Message::parse(b":pre\rfix PING x").is_none());
+    // Terminators at the very end are framing and are still accepted.
+    assert!(Message::parse(b"PING x\r\n").is_some());
+    assert!(Message::parse(b"PING x\n").is_some());
+    assert!(Message::parse(b"PING x\r").is_some());
+}
+
+#[test]
+fn the_fifteenth_parameter_does_not_keep_separator_spaces() {
+    let line = b"CMD 1 2 3 4 5 6 7 8 9 10 11 12 13 14    last words";
+    let message = Message::parse(line).unwrap();
+    assert_eq!(message.params.len(), 15);
+    assert_eq!(message.params[14], b"last words");
+
+    let line = b"CMD 1 2 3 4 5 6 7 8 9 10 11 12 13 14   :last words";
+    let message = Message::parse(line).unwrap();
+    assert_eq!(message.params[14], b"last words");
+
+    // Trailing spaces alone add no empty fifteenth parameter.
+    let line = b"CMD 1 2 3 4 5 6 7 8 9 10 11 12 13 14   ";
+    assert_eq!(Message::parse(line).unwrap().params.len(), 14);
+}

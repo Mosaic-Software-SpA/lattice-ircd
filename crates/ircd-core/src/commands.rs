@@ -14,6 +14,30 @@ use crate::state::{
     UnavailableKind, User,
 };
 
+/// What became of one requested channel mode change.
+enum ModeOutcome {
+    /// The state changed; tell the channel.
+    Applied,
+    /// The channel is already in that state.
+    Unchanged,
+    /// Refused, with the numeric and parameters that explain why.
+    Refused(u16, Vec<Vec<u8>>),
+}
+
+impl ModeOutcome {
+    fn from_change(changed: bool) -> Self {
+        if changed {
+            Self::Applied
+        } else {
+            Self::Unchanged
+        }
+    }
+
+    fn missing_argument() -> Self {
+        Self::Refused(ERR_NEEDMOREPARAMS, vec![b"MODE".to_vec()])
+    }
+}
+
 struct ModeChange {
     adding: bool,
     flag: char,
@@ -21,6 +45,26 @@ struct ModeChange {
 }
 
 impl ServerState {
+    /// Split a comma-separated list, bounded by [`limit::MAX_LIST_ITEMS`] or
+    /// the channel limit if that is higher, so one line cannot demand an
+    /// unbounded amount of work. The client is told when the rest is dropped.
+    fn bounded_list<'a>(&mut self, conn: u64, list: &'a [u8]) -> Vec<&'a [u8]> {
+        let cap = limit::MAX_LIST_ITEMS.max(self.config.limits.channels_per_user);
+        let mut items = list.split(|byte| *byte == b',');
+        let taken: Vec<&[u8]> = items.by_ref().take(cap).collect();
+        if let Some(first_dropped) = items.next() {
+            self.numeric(
+                conn,
+                ERR_TOOMANYTARGETS,
+                vec![
+                    first_dropped.to_vec(),
+                    b"Too many targets; the rest of the list was ignored".to_vec(),
+                ],
+            );
+        }
+        taken
+    }
+
     pub(crate) fn handle_join(&mut self, conn: u64, message: &Message, now: u64) {
         let Some(channel_list) = message.param(0) else {
             return;
@@ -33,7 +77,11 @@ impl ServerState {
             .param(1)
             .map(|value| value.split(|byte| *byte == b',').collect())
             .unwrap_or_default();
-        for (index, channel_bytes) in channel_list.split(|byte| *byte == b',').enumerate() {
+        for (index, channel_bytes) in self
+            .bounded_list(conn, channel_list)
+            .into_iter()
+            .enumerate()
+        {
             self.join_one(conn, channel_bytes, keys.get(index).copied(), now);
         }
     }
@@ -156,12 +204,7 @@ impl ServerState {
             user.channels.insert(folded.clone());
         }
 
-        let join = Message::with_prefix(
-            user.prefix().into_bytes(),
-            Command::Named("JOIN".to_owned()),
-            vec![display.clone().into_bytes()],
-        );
-        self.send_to_channel(&folded, &join, None);
+        self.send_channel_event(&folded, &user, "JOIN", vec![display.clone().into_bytes()]);
 
         if let Some(channel) = self.channels.get(&folded) {
             match &channel.topic {
@@ -188,7 +231,7 @@ impl ServerState {
             .map(|value| String::from_utf8_lossy(value).into_owned())
             .or_else(|| self.user_for_conn(conn).map(|user| user.nick.clone()))
             .unwrap_or_else(|| "Leaving".to_owned());
-        for channel in channels.split(|byte| *byte == b',') {
+        for channel in self.bounded_list(conn, channels) {
             self.part_one(conn, channel, reason.as_bytes(), now);
         }
     }
@@ -204,18 +247,22 @@ impl ServerState {
             return;
         };
         if !channel.members.contains_key(&user_id) {
-            self.numeric(conn, ERR_NOTONCHANNEL, vec![channel_bytes.to_vec()]);
+            let code = channel.modes.outsider_refusal();
+            self.numeric(conn, code, vec![channel_bytes.to_vec()]);
             return;
         }
-        let Some(user) = self.users.get(&user_id) else {
+        let Some(user) = self.users.get(&user_id).cloned() else {
             return;
         };
-        let part = Message::with_prefix(
-            user.prefix().into_bytes(),
-            Command::Named("PART".to_owned()),
-            vec![channel.name.clone().into_bytes(), reason.to_vec()],
-        );
-        self.send_to_channel(&folded, &part, None);
+        // The default part message is the nickname, which an anonymous
+        // channel must not reveal.
+        let reason = if channel.modes.anonymous && reason == user.nick.as_bytes() {
+            &[][..]
+        } else {
+            reason
+        };
+        let params = vec![channel.name.clone().into_bytes(), reason.to_vec()];
+        self.send_channel_event(&folded, &user, "PART", params);
         if let Some(channel) = self.channels.get_mut(&folded) {
             channel.members.remove(&user_id);
             channel.invited.remove(&user_id);
@@ -247,7 +294,8 @@ impl ServerState {
         };
         let membership = channel.members.get(&user_id).copied();
         if membership.is_none() {
-            self.numeric(conn, ERR_NOTONCHANNEL, vec![channel_bytes.to_vec()]);
+            let code = channel.modes.outsider_refusal();
+            self.numeric(conn, code, vec![channel_bytes.to_vec()]);
             return;
         }
         if message.params.len() < 2 {
@@ -284,23 +332,44 @@ impl ServerState {
             channel.topic_setter = Some(setter);
             channel.topic_set_at = Some(now);
         }
-        let Some(user) = self.users.get(&user_id) else {
+        let Some(user) = self.users.get(&user_id).cloned() else {
             return;
         };
-        let notice = Message::with_prefix(
-            user.prefix().into_bytes(),
-            Command::Named("TOPIC".to_owned()),
+        self.send_channel_event(
+            &folded,
+            &user,
+            "TOPIC",
             vec![display.into_bytes(), topic.into_bytes()],
         );
-        self.send_to_channel(&folded, &notice, None);
     }
 
-    fn send_names(&mut self, conn: u64, folded: &str) {
-        let Some(user_id) = self.connections.get(&conn).and_then(|state| state.user_id) else {
-            return;
+    /// Whether `target` may be shown to `requester` in a listing.
+    ///
+    /// Invisible (+i) users are only shown to themselves, to operators, and to
+    /// users who share a channel with them.
+    fn user_visible_to(&self, requester: &User, target: &User) -> bool {
+        !target.modes.invisible
+            || requester.id == target.id
+            || requester.modes.oper
+            || requester.modes.local_oper
+            || target
+                .channels
+                .iter()
+                .any(|channel| requester.channels.contains(channel))
+    }
+
+    /// Send the NAMES reply for one channel.
+    ///
+    /// Returns `false` without sending anything when the channel is secret,
+    /// private, or anonymous and the requester is not a member: the caller
+    /// must answer exactly as it would for a channel that does not exist.
+    fn send_names(&mut self, conn: u64, folded: &str) -> bool {
+        let Some(requester) = self.user_for_conn(conn).cloned() else {
+            return false;
         };
+        let user_id = requester.id;
         let Some(channel) = self.channels.get(folded) else {
-            return;
+            return false;
         };
         let channel_name = channel.name.clone();
         let secret = channel.modes.secret;
@@ -312,13 +381,8 @@ impl ServerState {
             .iter()
             .map(|(id, membership)| (*id, *membership))
             .collect();
-        if secret && !requester_is_member {
-            self.numeric(
-                conn,
-                RPL_ENDOFNAMES,
-                vec![channel_name.into_bytes(), b"End of /NAMES list".to_vec()],
-            );
-            return;
+        if (secret || private || anonymous) && !requester_is_member {
+            return false;
         }
         let symbol = if secret {
             '@'
@@ -328,28 +392,29 @@ impl ServerState {
             '='
         };
         let mut entries: Vec<String> = Vec::new();
-        if anonymous && !requester_is_member {
-            // The channel is invisible to non-members.
-        } else if anonymous {
-            if let Some(user) = self.users.get(&user_id) {
-                let membership = channel.members.get(&user_id).copied().unwrap_or_default();
-                entries.push(format!("{}{}", membership.prefix(), user.nick));
-            }
+        if anonymous {
+            let membership = channel.members.get(&user_id).copied().unwrap_or_default();
+            entries.push(format!("{}{}", membership.prefix(), requester.nick));
         } else {
             for (member_id, membership) in &members {
-                if let Some(member) = self.users.get(member_id) {
+                if let Some(member) = self.users.get(member_id)
+                    && (requester_is_member || self.user_visible_to(&requester, member))
+                {
                     entries.push(format!("{}{}", membership.prefix(), member.nick));
                 }
             }
         }
-        let header = format!("{symbol}{channel_name}");
+        let header = vec![
+            symbol.to_string().into_bytes(),
+            channel_name.clone().into_bytes(),
+        ];
         let mut chunk = String::new();
         for entry in entries {
             if !chunk.is_empty() && chunk.len() + 1 + entry.len() > 300 {
                 self.numeric(
                     conn,
                     RPL_NAMREPLY,
-                    vec![header.clone().into_bytes(), chunk.clone().into_bytes()],
+                    [header.clone(), vec![chunk.clone().into_bytes()]].concat(),
                 );
                 chunk.clear();
             }
@@ -362,7 +427,7 @@ impl ServerState {
             self.numeric(
                 conn,
                 RPL_NAMREPLY,
-                vec![header.into_bytes(), chunk.into_bytes()],
+                [header, vec![chunk.into_bytes()]].concat(),
             );
         }
         self.numeric(
@@ -370,17 +435,16 @@ impl ServerState {
             RPL_ENDOFNAMES,
             vec![channel_name.into_bytes(), b"End of /NAMES list".to_vec()],
         );
+        true
     }
 
     pub(crate) fn handle_names(&mut self, conn: u64, message: &Message) {
         match message.param(0) {
             Some(channels) => {
-                for channel_bytes in channels.split(|byte| *byte == b',') {
+                for channel_bytes in self.bounded_list(conn, channels) {
                     let display = String::from_utf8_lossy(channel_bytes).into_owned();
                     let folded = casemap::fold_str(&display);
-                    if self.channels.contains_key(&folded) {
-                        self.send_names(conn, &folded);
-                    } else {
+                    if !self.send_names(conn, &folded) {
                         self.numeric(
                             conn,
                             RPL_ENDOFNAMES,
@@ -392,7 +456,7 @@ impl ServerState {
             None => {
                 let channels: Vec<String> = self.channels.keys().cloned().collect();
                 for channel in channels {
-                    self.send_names(conn, &channel);
+                    let _ = self.send_names(conn, &channel);
                 }
                 self.numeric(
                     conn,
@@ -422,18 +486,16 @@ impl ServerState {
                 continue;
             }
             let member = channel.members.contains_key(&user_id);
-            if channel.modes.secret && !member {
+            // Neither a secret nor a private channel gives its name to an
+            // outsider. Listing a private one under a placeholder would still
+            // confirm a guessed name when it is asked for directly.
+            if (channel.modes.secret || channel.modes.private) && !member {
                 continue;
             }
-            let topic = if channel.modes.private && !member {
-                "Prv".to_owned()
-            } else {
-                channel.topic.clone().unwrap_or_default()
-            };
             rows.push((
                 channel.name.clone(),
                 channel.members.len().to_string(),
-                topic,
+                channel.topic.clone().unwrap_or_default(),
             ));
         }
         for (name, count, topic) in rows {
@@ -471,7 +533,10 @@ impl ServerState {
                 self.numeric(conn, ERR_NOTONCHANNEL, vec![channel_bytes.to_vec()]);
                 return;
             };
-            if channel.modes.invite_only && !membership.is_op && !membership.is_creator {
+            // An invitation overrides both +i and a ban, so issuing one that
+            // has either effect is a channel-operator action.
+            let overrides = channel.modes.invite_only || self.is_banned(channel, &target);
+            if overrides && !membership.is_op && !membership.is_creator {
                 self.numeric(conn, ERR_CHANOPRIVSNEEDED, vec![channel_bytes.to_vec()]);
                 return;
             }
@@ -528,7 +593,8 @@ impl ServerState {
             return;
         };
         let Some(membership) = channel.members.get(&sender_id).copied() else {
-            self.numeric(conn, ERR_NOTONCHANNEL, vec![channel_bytes.to_vec()]);
+            let code = channel.modes.outsider_refusal();
+            self.numeric(conn, code, vec![channel_bytes.to_vec()]);
             return;
         };
         if !membership.is_op && !membership.is_creator {
@@ -554,16 +620,16 @@ impl ServerState {
             .unwrap_or_else(|| target.nick.clone());
         let sender = self.users.get(&sender_id).cloned();
         if let Some(sender) = sender {
-            let kick = Message::with_prefix(
-                sender.prefix().into_bytes(),
-                Command::Named("KICK".to_owned()),
+            self.send_channel_event(
+                &folded,
+                &sender,
+                "KICK",
                 vec![
                     display.into_bytes(),
                     target.nick.clone().into_bytes(),
                     comment.into_bytes(),
                 ],
             );
-            self.send_to_channel(&folded, &kick, None);
         }
         if let Some(channel) = self.channels.get_mut(&folded) {
             channel.members.remove(&target.id);
@@ -606,71 +672,61 @@ impl ServerState {
         }
         if message.params.len() < 2 {
             let modes = user.mode_string();
-            self.numeric(conn, RPL_UMODEIS, vec![modes.into_bytes()]);
+            self.numeric(conn, RPL_UMODEIS, vec![format!("+{modes}").into_bytes()]);
             return;
         }
+        let user_id = user.id;
         let mut adding = true;
-        let mut changed = false;
         let mut unknown = false;
-        if let Some(mode_bytes) = message.param(1) {
-            for byte in mode_bytes {
-                match byte {
-                    b'+' => adding = true,
-                    b'-' => adding = false,
-                    _ => {
-                        let flag = *byte as char;
-                        let Some(stored) = self.user_for_conn(conn).map(|u| u.id) else {
-                            return;
-                        };
-                        let Some(state_user) = self.users.get_mut(&stored) else {
-                            return;
-                        };
-                        match flag {
-                            'i' => {
-                                state_user.modes.invisible = adding;
-                                changed = true;
-                            }
-                            'w' => {
-                                state_user.modes.wallops = adding;
-                                changed = true;
-                            }
-                            's' => {
-                                state_user.modes.server_notices = adding;
-                                changed = true;
-                            }
-                            'o' => {
-                                if !adding {
-                                    state_user.modes.oper = false;
-                                    changed = true;
-                                }
-                            }
-                            'O' => {
-                                if !adding {
-                                    state_user.modes.local_oper = false;
-                                    changed = true;
-                                }
-                            }
-                            'r' | 'a' | 'Z' => {}
-                            _ => unknown = true,
-                        }
-                    }
+        // Only what really changed is echoed, as `-i+s`.
+        let mut echoed = String::new();
+        let mut echoed_sign = None;
+        for byte in message.param(1).unwrap_or_default() {
+            let Some(user) = self.users.get_mut(&user_id) else {
+                return;
+            };
+            let flag = match byte {
+                b'+' => {
+                    adding = true;
+                    continue;
                 }
+                b'-' => {
+                    adding = false;
+                    continue;
+                }
+                byte => char::from(*byte),
+            };
+            let stored = match flag {
+                'i' => &mut user.modes.invisible,
+                'w' => &mut user.modes.wallops,
+                's' => &mut user.modes.server_notices,
+                // Operator status is granted by OPER alone; MODE only drops it.
+                'o' if !adding => &mut user.modes.oper,
+                'O' if !adding => &mut user.modes.local_oper,
+                'o' | 'O' | 'r' | 'a' | 'Z' => continue,
+                _ => {
+                    unknown = true;
+                    continue;
+                }
+            };
+            if std::mem::replace(stored, adding) != adding {
+                if echoed_sign != Some(adding) {
+                    echoed.push(if adding { '+' } else { '-' });
+                    echoed_sign = Some(adding);
+                }
+                echoed.push(flag);
             }
         }
         if unknown {
             self.numeric(conn, ERR_UMODEUNKNOWNFLAG, Vec::new());
         }
-        if changed && let Some(user) = self.user_for_conn(conn) {
-            let modes = user.mode_string();
-            let modes = if modes.starts_with('+') {
-                modes
-            } else {
-                format!("+{modes}")
-            };
+        if !echoed.is_empty()
+            && let Some(user) = self.users.get(&user_id)
+        {
             let notice = Message::with_prefix(
                 user.prefix().into_bytes(),
                 Command::Named("MODE".to_owned()),
-                vec![user.nick.clone().into_bytes(), modes.into_bytes()],
+                vec![user.nick.clone().into_bytes(), echoed.into_bytes()],
             );
             self.send_to_conn(conn, &notice);
         }
@@ -690,6 +746,10 @@ impl ServerState {
             return;
         };
         let membership = channel_snapshot.members.get(&sender_id).copied();
+        if membership.is_none() && channel_snapshot.modes.hides_channel() {
+            self.numeric(conn, ERR_NOSUCHCHANNEL, vec![channel_bytes.to_vec()]);
+            return;
+        }
         if message.params.len() < 2 {
             let mut params = vec![
                 channel_snapshot.name.clone().into_bytes(),
@@ -742,22 +802,24 @@ impl ServerState {
         let prefix = sender.prefix();
 
         for change in changes {
-            let applied = self.apply_mode_change(&folded, &prefix, &change, now);
-            if applied {
+            let outcome = self.apply_mode_change(&folded, &prefix, &change, now);
+            if let ModeOutcome::Refused(code, params) = outcome {
+                self.numeric(conn, code, params);
+            } else if matches!(outcome, ModeOutcome::Applied) {
                 let mut params = vec![
                     channel_snapshot.name.clone().into_bytes(),
                     format!("{}{}", if change.adding { '+' } else { '-' }, change.flag)
                         .into_bytes(),
                 ];
                 if let Some(argument) = &change.argument {
-                    params.push(argument.clone().into_bytes());
+                    let shown = if matches!(change.flag, 'b' | 'e' | 'I') {
+                        mask::canonical_user_mask(argument)
+                    } else {
+                        argument.clone()
+                    };
+                    params.push(shown.into_bytes());
                 }
-                let notice = Message::with_prefix(
-                    prefix.clone().into_bytes(),
-                    Command::Named("MODE".to_owned()),
-                    params,
-                );
-                self.send_to_channel(&folded, &notice, None);
+                self.send_channel_event(&folded, &sender, "MODE", params);
             }
         }
     }
@@ -768,147 +830,125 @@ impl ServerState {
         actor: &str,
         change: &ModeChange,
         now: u64,
-    ) -> bool {
-        let Some(channel_snapshot) = self.channels.get(folded).cloned() else {
-            return false;
+    ) -> ModeOutcome {
+        let masks_limit = self.config.limits.masks_per_channel;
+        let target = change
+            .argument
+            .as_deref()
+            .filter(|_| matches!(change.flag, 'o' | 'v'))
+            .map(|name| (name.to_owned(), self.find_user(name).cloned()));
+        let Some(channel) = self.channels.get_mut(folded) else {
+            return ModeOutcome::Unchanged;
         };
+        let channel_name = channel.name.clone().into_bytes();
         match change.flag {
             'b' | 'e' | 'I' => {
                 let Some(mask_text) = &change.argument else {
-                    return false;
+                    return ModeOutcome::Unchanged;
                 };
-                let masks_limit = self.config.limits.masks_per_channel;
-                let Some(channel) = self.channels.get_mut(folded) else {
-                    return false;
-                };
+                let mask_text = mask::canonical_user_mask(mask_text);
                 let list = match change.flag {
                     'b' => &mut channel.bans,
                     'e' => &mut channel.excepts,
                     _ => &mut channel.invite_masks,
                 };
-                if change.adding {
-                    if list.len() >= masks_limit {
-                        return false;
-                    }
-                    if !list.iter().any(|entry| entry.mask == *mask_text) {
+                let known = list
+                    .iter()
+                    .position(|entry| casemap::eq(entry.mask.as_bytes(), mask_text.as_bytes()));
+                match (change.adding, known) {
+                    (true, None) if list.len() >= masks_limit => ModeOutcome::Refused(
+                        ERR_BANLISTFULL,
+                        vec![channel_name, change.flag.to_string().into_bytes()],
+                    ),
+                    (true, None) => {
                         list.push(MaskEntry {
-                            mask: mask_text.clone(),
+                            mask: mask_text,
                             set_by: actor.to_owned(),
                             set_at: now,
                         });
+                        ModeOutcome::Applied
                     }
-                    true
-                } else {
-                    let before = list.len();
-                    list.retain(|entry| entry.mask != *mask_text);
-                    list.len() != before
+                    (false, Some(index)) => {
+                        list.remove(index);
+                        ModeOutcome::Applied
+                    }
+                    _ => ModeOutcome::Unchanged,
                 }
             }
             'o' | 'v' => {
-                let Some(target_name) = &change.argument else {
-                    return false;
+                let Some((name, target)) = target else {
+                    return ModeOutcome::missing_argument();
                 };
-                let Some(target) = self.find_user(target_name).cloned() else {
-                    return false;
-                };
-                let Some(channel) = self.channels.get_mut(folded) else {
-                    return false;
+                let Some(target) = target else {
+                    return ModeOutcome::Refused(ERR_NOSUCHNICK, vec![name.into_bytes()]);
                 };
                 let Some(member) = channel.members.get_mut(&target.id) else {
-                    return false;
+                    return ModeOutcome::Refused(
+                        ERR_USERNOTINCHANNEL,
+                        vec![target.nick.into_bytes(), channel_name],
+                    );
                 };
-                if change.flag == 'o' {
-                    member.is_op = change.adding;
+                let status = if change.flag == 'o' {
+                    &mut member.is_op
                 } else {
-                    member.has_voice = change.adding;
-                }
-                true
+                    &mut member.has_voice
+                };
+                let before = std::mem::replace(status, change.adding);
+                ModeOutcome::from_change(before != change.adding)
             }
-            'k' => {
-                if change.adding {
-                    let Some(key) = &change.argument else {
-                        return false;
-                    };
-                    if proto::validate_key(key.as_bytes()).is_err() {
-                        return false;
+            'k' if change.adding => {
+                let Some(key) = &change.argument else {
+                    return ModeOutcome::missing_argument();
+                };
+                if channel.key.is_some() {
+                    return ModeOutcome::Refused(ERR_KEYSET, vec![channel_name]);
+                }
+                if proto::validate_key(key.as_bytes()).is_err() {
+                    return ModeOutcome::Unchanged;
+                }
+                channel.key = Some(key.clone());
+                ModeOutcome::Applied
+            }
+            'k' => ModeOutcome::from_change(channel.key.take().is_some()),
+            'l' if change.adding => {
+                let Some(argument) = &change.argument else {
+                    return ModeOutcome::missing_argument();
+                };
+                match argument.parse::<u32>() {
+                    Ok(limit) if limit > 0 => {
+                        let before = channel.limit.replace(limit);
+                        ModeOutcome::from_change(before != Some(limit))
                     }
-                    let Some(channel) = self.channels.get_mut(folded) else {
-                        return false;
-                    };
-                    if channel.key.is_some() {
-                        return false;
+                    _ => ModeOutcome::Unchanged,
+                }
+            }
+            'l' => ModeOutcome::from_change(channel.limit.take().is_some()),
+            // Only local channels can be anonymous, and a secret channel
+            // cannot be private at the same time.
+            'a' if channel.kind != proto::ChannelKind::Local => ModeOutcome::Unchanged,
+            'p' if change.adding && channel.modes.secret => ModeOutcome::Unchanged,
+            'a' | 'p' | 's' | 'i' | 'm' | 'n' | 't' => {
+                let before = channel.modes.as_str();
+                match change.flag {
+                    'a' => channel.modes.anonymous = change.adding,
+                    'p' => channel.modes.private = change.adding,
+                    's' => {
+                        channel.modes.secret = change.adding;
+                        channel.modes.private &= !change.adding;
                     }
-                    channel.key = Some(key.clone());
-                    true
-                } else {
-                    let Some(channel) = self.channels.get_mut(folded) else {
-                        return false;
-                    };
-                    channel.key.take().is_some()
-                }
-            }
-            'l' => {
-                if change.adding {
-                    let Some(limit) = change
-                        .argument
-                        .as_deref()
-                        .and_then(|value| value.parse::<u32>().ok())
-                    else {
-                        return false;
-                    };
-                    if limit == 0 {
-                        return false;
+                    flag => {
+                        channel.modes.set(flag, change.adding);
                     }
-                    let Some(channel) = self.channels.get_mut(folded) else {
-                        return false;
-                    };
-                    channel.limit = Some(limit);
-                    true
-                } else {
-                    let Some(channel) = self.channels.get_mut(folded) else {
-                        return false;
-                    };
-                    channel.limit.take().is_some()
                 }
+                ModeOutcome::from_change(channel.modes.as_str() != before)
             }
-            'a' => {
-                if channel_snapshot.kind != crate::proto::ChannelKind::Local {
-                    return false;
-                }
-                let Some(channel) = self.channels.get_mut(folded) else {
-                    return false;
-                };
-                channel.modes.anonymous = change.adding;
-                true
-            }
-            'p' => {
-                if change.adding && channel_snapshot.modes.secret {
-                    return false;
-                }
-                let Some(channel) = self.channels.get_mut(folded) else {
-                    return false;
-                };
-                channel.modes.private = change.adding;
-                true
-            }
-            's' => {
-                let Some(channel) = self.channels.get_mut(folded) else {
-                    return false;
-                };
-                channel.modes.secret = change.adding;
-                if change.adding {
-                    channel.modes.private = false;
-                }
-                true
-            }
-            'i' | 'm' | 'n' | 't' => {
-                let Some(channel) = self.channels.get_mut(folded) else {
-                    return false;
-                };
-                channel.modes.set(change.flag, change.adding)
-            }
-            'q' | 'r' | 'O' => false,
-            _ => false,
+            flag => ModeOutcome::Refused(
+                ERR_UNKNOWNMODE,
+                vec![
+                    flag.to_string().into_bytes(),
+                    b"is unknown mode char to me".to_vec(),
+                ],
+            ),
         }
     }
 
@@ -1093,10 +1133,25 @@ impl ServerState {
         let oper_only = message.param(1).is_some_and(|bytes| bytes == b"o");
         let folded = casemap::fold_str(&mask_text);
         let mut reports: Vec<(String, String, String, String, String, String, String)> = Vec::new();
+        let Some(requester) = self.user_for_conn(conn).cloned() else {
+            return;
+        };
         if let Some(channel) = self.channels.get(&folded) {
+            let member = channel.members.contains_key(&requester.id);
+            let hidden = channel.modes.secret || channel.modes.private || channel.modes.anonymous;
             for (member_id, membership) in &channel.members {
+                if hidden && !member {
+                    // Outsiders learn nothing about a hidden channel.
+                    break;
+                }
+                if channel.modes.anonymous && *member_id != requester.id {
+                    continue;
+                }
                 if let Some(user) = self.users.get(member_id) {
                     if oper_only && !(user.modes.oper || user.modes.local_oper) {
+                        continue;
+                    }
+                    if !member && !self.user_visible_to(&requester, user) {
                         continue;
                     }
                     reports.push(who_report(user, &channel.name, Some(*membership)));
@@ -1106,6 +1161,9 @@ impl ServerState {
             let wildcard = mask_text == "0" || mask_text == "*";
             for user in self.users.values() {
                 if oper_only && !(user.modes.oper || user.modes.local_oper) {
+                    continue;
+                }
+                if !self.user_visible_to(&requester, user) {
                     continue;
                 }
                 let matches = wildcard
@@ -1118,7 +1176,9 @@ impl ServerState {
                 }
             }
         }
-        for (channel, username, hostname, server, nick, flags, realname) in reports {
+        let server_name = self.config.server.name.clone();
+        for (channel, username, hostname, _, nick, flags, realname) in reports {
+            let server = server_name.clone();
             self.numeric(
                 conn,
                 RPL_WHOREPLY,
@@ -1138,6 +1198,7 @@ impl ServerState {
 
     pub(crate) fn handle_whois(&mut self, conn: u64, message: &Message, now: u64) {
         let Some(target) = message.params.last().cloned() else {
+            self.numeric(conn, ERR_NONICKNAMEGIVEN, Vec::new());
             return;
         };
         if message.params.len() >= 2
@@ -1154,7 +1215,7 @@ impl ServerState {
             return;
         }
         let requester_id = self.connections.get(&conn).and_then(|state| state.user_id);
-        for nick_bytes in target.split(|byte| *byte == b',') {
+        for nick_bytes in self.bounded_list(conn, &target) {
             let nick = String::from_utf8_lossy(nick_bytes).into_owned();
             let Some(user) = self.find_user(&nick).cloned() else {
                 self.numeric(conn, ERR_NOSUCHNICK, vec![nick_bytes.to_vec()]);
@@ -1260,6 +1321,7 @@ impl ServerState {
 
     pub(crate) fn handle_whowas(&mut self, conn: u64, message: &Message) {
         let Some(nick_bytes) = message.param(0) else {
+            self.numeric(conn, ERR_NONICKNAMEGIVEN, Vec::new());
             return;
         };
         let nick = String::from_utf8_lossy(nick_bytes).into_owned();
@@ -1268,6 +1330,8 @@ impl ServerState {
             .param(1)
             .and_then(|bytes| str::from_utf8(bytes).ok())
             .and_then(|text| text.parse::<usize>().ok())
+            // RFC 2812: a count that is not positive means "all entries".
+            .filter(|count| *count > 0)
             .unwrap_or(usize::MAX);
         let entries: Vec<_> = self
             .nick_history
@@ -1313,9 +1377,13 @@ impl ServerState {
     }
 
     pub(crate) fn handle_trace(&mut self, conn: u64) {
+        let Some(requester) = self.user_for_conn(conn).cloned() else {
+            return;
+        };
         let users: Vec<(String, bool)> = self
             .users
             .values()
+            .filter(|user| self.user_visible_to(&requester, user))
             .map(|user| (user.nick.clone(), user.modes.oper || user.modes.local_oper))
             .collect();
         for (nick, oper) in users {
@@ -1323,19 +1391,27 @@ impl ServerState {
                 self.numeric(
                     conn,
                     RPL_TRACEOPERATOR,
-                    vec![b"1".to_vec(), nick.into_bytes()],
+                    vec![b"Oper".to_vec(), b"1".to_vec(), nick.into_bytes()],
                 );
             } else {
-                self.numeric(conn, RPL_TRACEUSER, vec![b"1".to_vec(), nick.into_bytes()]);
+                self.numeric(
+                    conn,
+                    RPL_TRACEUSER,
+                    vec![b"User".to_vec(), b"1".to_vec(), nick.into_bytes()],
+                );
             }
         }
         self.numeric(
             conn,
             RPL_TRACESERVER,
             vec![
+                b"Serv".to_vec(),
                 b"1".to_vec(),
-                b"0".to_vec(),
+                b"0S".to_vec(),
+                format!("{}C", self.users.len()).into_bytes(),
                 self.config.server.name.clone().into_bytes(),
+                format!("*!*@{}", self.config.server.name).into_bytes(),
+                b"V0210".to_vec(),
             ],
         );
         self.numeric(
@@ -1356,10 +1432,11 @@ impl ServerState {
             .param(0)
             .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
             .filter(|text| !text.is_empty());
+        let now_away = away.is_some();
         if let Some(user) = self.users.get_mut(&user_id) {
             user.away = away;
         }
-        if message.param(0).is_some() {
+        if now_away {
             self.numeric(
                 conn,
                 RPL_NOWAWAY,
@@ -1420,64 +1497,74 @@ impl ServerState {
             return;
         };
         let identity = user.prefix();
+        // The lockout follows what the client cannot change: its certificate,
+        // or its address on a plaintext listener. A nickname change or a
+        // reconnect must not earn a fresh set of guesses.
+        let attempt_key = oper_attempt_key(&user);
         if self
-            .oper_backoff
-            .get(&identity)
-            .is_some_and(|until| *until > now)
+            .oper_attempts
+            .get(&attempt_key)
+            .is_some_and(|attempts| attempts.blocked_until > now)
         {
             self.numeric(conn, ERR_PASSWDMISMATCH, Vec::new());
             return;
         }
-        let Some(operator) = self
-            .config
-            .operators
-            .iter()
-            .find(|operator| operator.name == name)
-            .cloned()
-        else {
-            self.note_oper_failure(&identity, now);
-            self.numeric(conn, ERR_PASSWDMISMATCH, Vec::new());
-            return;
-        };
-        if !mask::matches(operator.host_mask.as_bytes(), identity.as_bytes()) {
-            self.note_oper_failure(&identity, now);
-            self.numeric(conn, ERR_NOOPERHOST, Vec::new());
-            return;
-        }
-        match crate::auth::verify_password(password.as_str(), &operator.password_hash) {
-            Ok(true) => {
-                self.oper_failures.remove(&identity);
-                self.oper_backoff.remove(&identity);
-                let user_id = user.id;
-                if let Some(stored) = self.users.get_mut(&user_id) {
-                    stored.modes.oper = true;
+        let operators = &self.config.operators;
+        let operator = operators.iter().find(|operator| operator.name == name);
+        // An unknown name still costs one Argon2id verification, and the host
+        // is mentioned only to someone who knows the password: neither the
+        // reply nor its timing tells a guesser which names exist.
+        let hash = operator
+            .or_else(|| operators.first())
+            .map(|operator| operator.password_hash.as_str());
+        let verified = hash.is_some_and(|hash| {
+            matches!(
+                crate::auth::verify_password(password.as_str(), hash),
+                Ok(true)
+            )
+        });
+        let refusal = match operator {
+            Some(operator) if verified => {
+                if mask::matches(operator.host_mask.as_bytes(), identity.as_bytes()) {
+                    None
+                } else {
+                    Some(ERR_NOOPERHOST)
                 }
-                self.numeric(
-                    conn,
-                    RPL_YOUREOPER,
-                    vec![b"You are now an IRC operator".to_vec()],
-                );
-                let notice = Message::with_prefix(
-                    user.prefix().into_bytes(),
-                    Command::Named("MODE".to_owned()),
-                    vec![user.nick.into_bytes(), b"+o".to_vec()],
-                );
-                self.send_to_conn(conn, &notice);
             }
-            _ => {
-                self.note_oper_failure(&identity, now);
-                self.numeric(conn, ERR_PASSWDMISMATCH, Vec::new());
-            }
+            _ => Some(ERR_PASSWDMISMATCH),
+        };
+        if let Some(code) = refusal {
+            self.note_oper_failure(&attempt_key, now);
+            self.numeric(conn, code, Vec::new());
+            return;
         }
+        self.oper_attempts.remove(&attempt_key);
+        if let Some(stored) = self.users.get_mut(&user.id) {
+            stored.modes.oper = true;
+        }
+        self.numeric(
+            conn,
+            RPL_YOUREOPER,
+            vec![b"You are now an IRC operator".to_vec()],
+        );
+        let notice = Message::with_prefix(
+            user.prefix().into_bytes(),
+            Command::Named("MODE".to_owned()),
+            vec![user.nick.into_bytes(), b"+o".to_vec()],
+        );
+        self.send_to_conn(conn, &notice);
     }
 
-    fn note_oper_failure(&mut self, identity: &str, now: u64) {
-        let failures = self.oper_failures.entry(identity.to_owned()).or_insert(0);
-        *failures += 1;
-        if *failures >= 3 {
-            let delay = 30 * u64::from(*failures).min(10);
-            self.oper_backoff
-                .insert(identity.to_owned(), now.saturating_add(delay));
+    fn note_oper_failure(&mut self, attempt_key: &str, now: u64) {
+        let attempts = self
+            .oper_attempts
+            .entry(attempt_key.to_owned())
+            .or_default();
+        attempts.failures = attempts.failures.saturating_add(1);
+        attempts.last_failure = now;
+        if attempts.failures >= 3 {
+            let delay = 30 * u64::from(attempts.failures).min(10);
+            attempts.blocked_until = now.saturating_add(delay);
         }
     }
 
@@ -1561,6 +1648,24 @@ impl ServerState {
     }
 }
 
+/// Key for OPER failure tracking: the certificate fingerprint when there is
+/// one, otherwise the peer address.
+fn oper_attempt_key(user: &User) -> String {
+    use std::fmt::Write as _;
+
+    match user.fingerprint {
+        Some(fingerprint) => {
+            let mut key = String::with_capacity(67);
+            key.push_str("fp:");
+            for byte in fingerprint {
+                let _ = write!(key, "{byte:02x}");
+            }
+            key
+        }
+        None => format!("host:{}", user.hostname),
+    }
+}
+
 fn who_report(
     user: &User,
     channel: &str,
@@ -1594,9 +1699,14 @@ fn parse_mode_changes(mode: &[u8], arguments: &[&[u8]]) -> Vec<ModeChange> {
         match byte {
             b'+' => adding = true,
             b'-' => adding = false,
+            // Every applied change is broadcast to the whole channel, so one
+            // line may carry only a bounded number of them.
+            _ if changes.len() >= crate::limit::MAX_MODE_CHANGES => break,
             _ => {
                 let flag = char::from(*byte);
-                let takes_argument = matches!(flag, 'O' | 'o' | 'v' | 'k' | 'l' | 'b' | 'e' | 'I');
+                // Removing the limit takes no argument (RFC 2811).
+                let takes_argument = matches!(flag, 'O' | 'o' | 'v' | 'k' | 'b' | 'e' | 'I')
+                    || (flag == 'l' && adding);
                 let argument = if takes_argument && argument_changes < 3 {
                     let value = arguments
                         .get(argument_index)

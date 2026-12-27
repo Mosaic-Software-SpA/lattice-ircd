@@ -38,9 +38,14 @@ fn part_relays_to_every_member_and_keeps_the_channel_alive() {
 
     server.send(2, "PART #room :bye");
     let lines = server.all_lines();
-    assert!(lines.iter().any(|(conn, line)| {
-        (*conn == 1 || *conn == 2) && line.contains("PART #room") && line.contains("bye")
-    }));
+    for member in [1, 2] {
+        assert!(
+            lines.iter().any(|(conn, line)| {
+                *conn == member && line.contains("PART #room") && line.contains("bye")
+            }),
+            "member {member} did not receive the PART: {lines:?}"
+        );
+    }
     assert!(server.state.find_channel("#room").is_some());
 }
 

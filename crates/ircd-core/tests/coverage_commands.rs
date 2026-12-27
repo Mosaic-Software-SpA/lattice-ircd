@@ -93,6 +93,11 @@ fn names_and_list_cover_visibility_rules() {
     let list = server.lines_for(2);
     assert!(has_numeric(&list, "322"));
     assert!(has_numeric(&list, "323"));
+    assert!(list.iter().any(|line| line.contains("#public")));
+    assert!(
+        !list.iter().any(|line| line.contains("#secret")),
+        "{list:?}"
+    );
 
     server.send(2, "NAMES #public");
     assert!(has_numeric(&server.lines_for(2), "353"));
@@ -101,7 +106,12 @@ fn names_and_list_cover_visibility_rules() {
     server.send(2, "NAMES #missing");
     assert!(has_numeric(&server.lines_for(2), "366"));
     server.send(2, "NAMES");
-    assert!(has_numeric(&server.lines_for(2), "366"));
+    let names = server.lines_for(2);
+    assert!(has_numeric(&names, "366"));
+    assert!(
+        !names.iter().any(|line| line.contains("#secret")),
+        "{names:?}"
+    );
 }
 
 #[test]
@@ -153,7 +163,11 @@ fn user_mode_changes_and_errors_are_covered() {
     server.register(1, "alice");
     server.register(2, "bob");
     server.send(1, "MODE alice +iws");
-    assert!(has_numeric(&server.lines_for(1), "221") || true);
+    let echoed = server.lines_for(1);
+    assert!(
+        echoed.iter().any(|line| line.contains(" MODE alice ")),
+        "{echoed:?}"
+    );
     server.send(1, "MODE alice");
     assert!(has_numeric(&server.lines_for(1), "221"));
     server.send(1, "MODE bob +i");

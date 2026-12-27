@@ -38,7 +38,7 @@ const fn spec(
 fn command_spec(name: &str) -> Option<CommandSpec> {
     Some(match name {
         "PASS" => spec(1, false, true, false),
-        "NICK" => spec(1, false, false, false),
+        "NICK" => spec(0, false, false, false),
         "USER" => spec(4, false, true, false),
         "QUIT" => spec(0, false, false, false),
         "PING" => spec(0, false, false, false),
@@ -273,9 +273,12 @@ impl ServerState {
             let previous_hostname = stored.hostname.clone();
             let previous_realname = stored.realname.clone();
 
-            if previous_folded == folded {
+            if previous_nick == nick {
                 return;
             }
+            // A change of letter case only keeps the same identity: it is
+            // announced, but leaves no WHOWAS entry for a nick still in use.
+            let case_only = previous_folded == folded;
 
             if let Some(user) = self.users.get_mut(&user_id) {
                 user.nick = nick.to_owned();
@@ -283,16 +286,18 @@ impl ServerState {
             }
             self.users_by_nick.remove(&previous_folded);
             self.users_by_nick.insert(folded, user_id);
-            self.nick_history
-                .entry(previous_folded)
-                .or_default()
-                .push_front(NickHistoryEntry {
-                    nick: previous_nick,
-                    username: previous_username,
-                    hostname: previous_hostname,
-                    realname: previous_realname,
-                    left_at: now,
-                });
+            if !case_only {
+                self.record_history(
+                    previous_folded,
+                    NickHistoryEntry {
+                        nick: previous_nick,
+                        username: previous_username,
+                        hostname: previous_hostname,
+                        realname: previous_realname,
+                        left_at: now,
+                    },
+                );
+            }
             let notice = Message::with_prefix(
                 previous_prefix.into_bytes(),
                 Command::Named("NICK".to_owned()),
@@ -356,7 +361,8 @@ impl ServerState {
         let modes = connection.pending_modes;
         let fingerprint = connection.fingerprint;
         let hostname = connection.peer_host.clone();
-        let password = connection.password.as_ref().map(|value| value.to_string());
+        // Still the scrubbing type: a plain copy would outlive the check.
+        let password = connection.password.clone();
 
         if proto::validate_nick(nick.as_bytes(), self.config.limits.nick_length).is_err() {
             self.numeric(conn, ERR_ERRONEUSNICKNAME, vec![nick.into_bytes()]);
@@ -457,7 +463,7 @@ impl ServerState {
                 server.into_bytes(),
                 version.as_bytes().to_vec(),
                 b"iwOorsZa".to_vec(),
-                b"OovaimnpqrstklbeI".to_vec(),
+                b"ovaimnpstklbeI".to_vec(),
             ],
         );
         self.numeric(
@@ -465,7 +471,7 @@ impl ServerState {
             RPL_ISUPPORT,
             vec![
                 format!(
-                    "CASEMAPPING=rfc1459 CHANNELLEN=50 NICKLEN={} CHANTYPES=#&+ PREFIX=(ov)@+ CHANMODES=beI,k,l,amnpqrst STATUSMSG=@+",
+                    "CASEMAPPING=rfc1459 CHANNELLEN=50 NICKLEN={} CHANTYPES=#&+ PREFIX=(ov)@+ CHANMODES=beI,k,l,aimnpst",
                     self.config.limits.nick_length
                 )
                 .into_bytes(),
@@ -548,9 +554,10 @@ impl ServerState {
         let reply = Message::with_prefix(
             self.config.server.name.clone().into_bytes(),
             Command::Named("PONG".to_owned()),
+            // RFC 2812: the server that answers, then the token it was sent.
             vec![
-                origin.to_vec(),
                 self.config.server.name.clone().into_bytes(),
+                origin.to_vec(),
             ],
         );
         self.send_to_conn(conn, &reply);
@@ -565,7 +572,10 @@ impl ServerState {
     fn handle_quit(&mut self, conn: u64, message: &Message, now: u64) {
         let reason = message
             .param(0)
-            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+            // The marker separates a user's own text from reasons the server
+            // generates (ping timeout, KILL), which a user could otherwise
+            // imitate.
+            .map(|bytes| format!("Quit: {}", String::from_utf8_lossy(bytes)))
             .unwrap_or_else(|| "Client Quit".to_owned());
         self.note_close_reason(conn, CloseReason::ClientQuit);
         self.disconnect(conn, now, &reason);
@@ -628,9 +638,15 @@ impl ServerState {
         is_notice: bool,
     ) {
         let command = if is_notice { "NOTICE" } else { "PRIVMSG" };
-        let is_mask = target
-            .first()
-            .is_some_and(|byte| matches!(byte, b'$' | b'#'))
+        // Channel names may legally contain `*` and `?`; an existing channel
+        // is always a channel, never a host mask.
+        let is_channel = self
+            .channels
+            .contains_key(&casemap::fold_str(&String::from_utf8_lossy(target)));
+        let is_mask = !is_channel
+            && target
+                .first()
+                .is_some_and(|byte| matches!(byte, b'$' | b'#'))
             && target.iter().any(|byte| matches!(byte, b'*' | b'?'));
         if is_mask {
             if !self.is_oper(conn) {
@@ -688,19 +704,24 @@ impl ServerState {
             };
             let membership = channel.members.get(&sender_id).copied();
             let sender = self.users.get(&sender_id).cloned();
+            let refusal = if membership.is_none() && channel.modes.hides_channel() {
+                ERR_NOSUCHCHANNEL
+            } else {
+                ERR_CANNOTSENDTOCHAN
+            };
             if let Some(sender) = &sender {
                 if channel.modes.no_external && membership.is_none() {
-                    self.error(conn, is_notice, ERR_CANNOTSENDTOCHAN, vec![target.to_vec()]);
+                    self.error(conn, is_notice, refusal, vec![target.to_vec()]);
                     return;
                 }
                 if channel.modes.moderated && !membership.is_some_and(|member| member.may_speak()) {
-                    self.error(conn, is_notice, ERR_CANNOTSENDTOCHAN, vec![target.to_vec()]);
+                    self.error(conn, is_notice, refusal, vec![target.to_vec()]);
                     return;
                 }
                 if self.is_banned(channel, sender)
                     && !membership.is_some_and(|member| member.may_speak())
                 {
-                    self.error(conn, is_notice, ERR_CANNOTSENDTOCHAN, vec![target.to_vec()]);
+                    self.error(conn, is_notice, refusal, vec![target.to_vec()]);
                     return;
                 }
             }

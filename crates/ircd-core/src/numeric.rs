@@ -146,3 +146,65 @@ numerics! {
     ERR_USERSDONTMATCH = 502;
     RPL_WHOISSECURE = 671;
 }
+
+/// The closing text of a reply whose wording never varies, with the number of
+/// parameters that come before it (RFC 2812 section 5).
+///
+/// A caller that supplies its own text passes one parameter more, and nothing
+/// is added.
+#[must_use]
+pub fn standard_text(code: u16) -> Option<(usize, &'static str)> {
+    Some(match code {
+        RPL_ENDOFSTATS => (1, "End of STATS report"),
+        RPL_ENDOFWHO => (1, "End of WHO list"),
+        RPL_NOTOPIC => (1, "No topic is set"),
+        RPL_ENDOFINVITELIST => (1, "End of channel invite list"),
+        RPL_ENDOFEXCEPTLIST => (1, "End of channel exception list"),
+        RPL_ENDOFBANLIST => (1, "End of channel ban list"),
+        ERR_NOSUCHNICK => (1, "No such nick/channel"),
+        ERR_NOSUCHSERVER => (1, "No such server"),
+        ERR_NOSUCHCHANNEL => (1, "No such channel"),
+        ERR_CANNOTSENDTOCHAN => (1, "Cannot send to channel"),
+        ERR_TOOMANYCHANNELS => (1, "You have joined too many channels"),
+        ERR_WASNOSUCHNICK => (1, "There was no such nickname"),
+        ERR_TOOMANYTARGETS => (1, "Too many targets"),
+        ERR_NOORIGIN => (0, "No origin specified"),
+        ERR_NORECIPIENT => (0, "No recipient given"),
+        ERR_NOTEXTTOSEND => (0, "No text to send"),
+        ERR_UNKNOWNCOMMAND => (1, "Unknown command"),
+        ERR_NOMOTD => (0, "MOTD File is missing"),
+        ERR_NONICKNAMEGIVEN => (0, "No nickname given"),
+        ERR_ERRONEUSNICKNAME => (1, "Erroneous nickname"),
+        ERR_NICKNAMEINUSE => (1, "Nickname is already in use"),
+        ERR_NICKCOLLISION => (1, "Nickname collision KILL"),
+        ERR_UNAVAILRESOURCE => (1, "Nick/channel is temporarily unavailable"),
+        ERR_USERNOTINCHANNEL => (2, "They aren't on that channel"),
+        ERR_NOTONCHANNEL => (1, "You're not on that channel"),
+        ERR_USERONCHANNEL => (2, "is already on channel"),
+        ERR_SUMMONDISABLED => (0, "SUMMON has been disabled"),
+        ERR_USERSDISABLED => (0, "USERS has been disabled"),
+        ERR_NOTREGISTERED => (0, "You have not registered"),
+        ERR_NEEDMOREPARAMS => (1, "Not enough parameters"),
+        ERR_ALREADYREGISTRED => (0, "Unauthorized command (already registered)"),
+        ERR_NOPERMFORHOST => (0, "Your host isn't among the privileged"),
+        ERR_PASSWDMISMATCH => (0, "Password incorrect"),
+        ERR_YOUREBANNEDCREEP => (0, "You are banned from this server"),
+        ERR_KEYSET => (1, "Channel key already set"),
+        ERR_CHANNELISFULL => (1, "Cannot join channel (+l)"),
+        ERR_INVITEONLYCHAN => (1, "Cannot join channel (+i)"),
+        ERR_BANNEDFROMCHAN => (1, "Cannot join channel (+b)"),
+        ERR_BADCHANNELKEY => (1, "Cannot join channel (+k)"),
+        ERR_BADCHANMASK => (1, "Bad Channel Mask"),
+        ERR_NOCHANMODES => (1, "Channel doesn't support modes"),
+        ERR_BANLISTFULL => (2, "Channel list is full"),
+        ERR_NOPRIVILEGES => (0, "Permission Denied- You're not an IRC operator"),
+        ERR_CHANOPRIVSNEEDED => (1, "You're not channel operator"),
+        ERR_CANTKILLSERVER => (0, "You can't kill a server!"),
+        ERR_RESTRICTED => (0, "Your connection is restricted!"),
+        ERR_UNIQOPPRIVSNEEDED => (0, "You're not the original channel operator"),
+        ERR_NOOPERHOST => (0, "No O-lines for your host"),
+        ERR_UMODEUNKNOWNFLAG => (0, "Unknown MODE flag"),
+        ERR_USERSDONTMATCH => (0, "Cannot change mode for other users"),
+        _ => return None,
+    })
+}
