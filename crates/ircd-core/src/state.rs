@@ -579,9 +579,16 @@ impl ServerState {
     }
 
     /// Replace the configuration and MOTD after a rehash.
-    pub fn apply_config(&mut self, config: Config, motd: Vec<String>) {
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ConfigError`], and keeps the running configuration, when
+    /// the new one is invalid.
+    pub fn apply_config(&mut self, config: Config, motd: Vec<String>) -> Result<(), ConfigError> {
+        config.validate()?;
         self.config = config;
         self.motd = motd;
+        Ok(())
     }
 
     /// Find a user by display nickname using RFC case folding.
@@ -1326,5 +1333,67 @@ mod tests {
             !state.nick_history.contains_key("ghost"),
             "the oldest goes first"
         );
+    }
+
+    #[test]
+    fn an_invalid_new_configuration_leaves_the_running_one_in_place() {
+        let mut state = server();
+        let mut bad = config();
+        bad.server.name = "other.test".to_owned();
+        bad.tls.require_client_cert = false;
+        assert_eq!(
+            state.apply_config(bad, vec!["new".to_owned()]),
+            Err(ConfigError::ClientCertificatesRequired)
+        );
+        assert_eq!(state.config.server.name, "irc.test");
+        assert_eq!(state.motd, ["Welcome"]);
+        let mut good = config();
+        good.server.name = "other.test".to_owned();
+        assert_eq!(state.apply_config(good, Vec::new()), Ok(()));
+        assert_eq!(state.config.server.name, "other.test");
+    }
+
+    #[test]
+    fn an_outsider_is_told_that_a_hidden_channel_does_not_exist() {
+        let mut state = server();
+        for line in ["TOPIC #room", "PART #room", "KICK #room bob"] {
+            let lines = run(&mut state, 3, line);
+            assert!(
+                lines[0].starts_with(":irc.test 442 carol #room :"),
+                "{lines:?}"
+            );
+        }
+        for mode in ["+s", "-s+p"] {
+            run(&mut state, 1, &format!("MODE #room {mode}"));
+            for line in ["TOPIC #room", "PART #room", "KICK #room bob", "MODE #room"] {
+                let lines = run(&mut state, 3, line);
+                assert!(
+                    lines[0].starts_with(":irc.test 403 carol #room :"),
+                    "{line}: {lines:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_same_certificate_can_take_over_a_nickname() {
+        for (fingerprint, taken_over) in
+            [(None, false), (Some([9; 32]), false), (Some([1; 32]), true)]
+        {
+            let mut state = server();
+            state
+                .connect(9, "192.0.2.9", true, fingerprint, NOW)
+                .unwrap();
+            run(&mut state, 9, "NICK alice");
+            assert_eq!(
+                state.find_user("alice").unwrap().conn,
+                1,
+                "NICK alone takes nothing"
+            );
+            run(&mut state, 9, "USER x 0 * :x");
+            let owner = state.find_user("alice").unwrap().conn;
+            assert_eq!(owner == 9, taken_over, "{fingerprint:?}");
+            assert_eq!(state.connection(1).is_none(), taken_over);
+        }
     }
 }
