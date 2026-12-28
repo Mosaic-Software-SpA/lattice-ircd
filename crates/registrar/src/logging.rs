@@ -20,12 +20,21 @@ pub fn init() {
 /// An empty or unusable list selects `default`, so that a mistake cannot
 /// silence the log. Span filters (`target[span]`) are not supported.
 fn log_filter(requested: &str, default: &str) -> Targets {
-    let directives: Vec<&str> = requested
+    let directives: Vec<String> = requested
         .split(',')
-        .map(str::trim)
+        .map(|directive| {
+            directive
+                .split('=')
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join("=")
+        })
         .filter(|directive| !directive.is_empty())
         .collect();
-    let usable = !directives.is_empty() && !requested.contains(['[', ']', '{', '}']);
+    // The parser takes anything else for a target name, which would match
+    // nothing and silence the log.
+    let odd = |c: char| c.is_whitespace() || matches!(c, '[' | ']' | '{' | '}');
+    let usable = !directives.is_empty() && !directives.iter().any(|text| text.contains(odd));
     usable
         .then(|| directives.join(",").parse().ok())
         .flatten()
@@ -49,6 +58,9 @@ mod tests {
             "registrar=info;x",
             "registrar=info=debug",
             "registrar[span]=debug",
+            "warn info",
+            "registrar warn",
+            "registrar=info rustls=warn",
             "registrar[{conn=1}]=debug",
         ] {
             let filter = log_filter(bad, DEFAULT_FILTER);
@@ -64,6 +76,8 @@ mod tests {
             "registrar=debug,warn",
             " registrar=debug , warn ,",
             ",registrar=DEBUG,,WARN",
+            "registrar = debug,warn",
+            "registrar\t=debug , warn",
         ] {
             let filter = log_filter(text, DEFAULT_FILTER);
             assert!(

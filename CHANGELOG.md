@@ -9,8 +9,7 @@ All notable changes to this project are documented here. The format follows
 ### Changed
 
 - All dependencies are at their latest release, including `rusqlite` 0.44
-  (SQLite 3.55.0) and `rpassword` 8. See
-  `docs/security/dependency-audit-2026-12-27.md`.
+  (SQLite 3.55.0) and `rpassword` 8.
 - `RUST_LOG` accepts a comma-separated list of `level`, `target` and
   `target=level`. Span and field filters (`target[span]=level`) are no longer
   supported and select the default filter.
