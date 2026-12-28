@@ -259,7 +259,7 @@ docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
   -p 6697:6697 \
   -v /etc/lattice-ircd/ircd.toml:/etc/lattice-ircd/ircd.toml:ro \
   -v /etc/lattice-ircd/certs:/etc/lattice-ircd/certs:ro \
-  ghcr.io/mosaic-software-spa/lattice-ircd:0.1.3
+  ghcr.io/mosaic-software-spa/lattice-ircd:0.2.0
 ```
 
 The container starts only when `ircd.toml` exists and validates. Generate all

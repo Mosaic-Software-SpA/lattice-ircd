@@ -20,7 +20,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
-ircd-tls = { version = "0.2.1", path = "../ircd-tls" }
+ircd-tls = { version = "0.2.0", path = "../ircd-tls" }
 ml-dsa = { version = "0.1.3", default-features = false, features = ["alloc", "pkcs8", "zeroize"] }
 pkcs8 = { version = "0.11.0", features = ["pem"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -37,5 +37,5 @@ tempfile = "3.27.0"
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "logging"] }
 
 [dev-dependencies]
-ircd-cert = { version = "0.2.1", path = "../ircd-cert" }
+ircd-cert = { version = "0.2.0", path = "../ircd-cert" }
 rcgen = "0.14.12"

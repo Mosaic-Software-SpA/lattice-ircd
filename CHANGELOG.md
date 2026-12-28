@@ -4,28 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.2.1] - 2026-12-27
-
-### Changed
-
-- All dependencies are at their latest release, including `rusqlite` 0.44
-  (SQLite 3.55.0) and `rpassword` 8.
-- `RUST_LOG` accepts a comma-separated list of `level`, `target` and
-  `target=level`. Span and field filters (`target[span]=level`) are no longer
-  supported and select the default filter.
-
-### Removed
-
-- The `hex` dependency and the regular-expression packages behind the
-  `env-filter` feature of `tracing-subscriber`, plus dependency entries that
-  nothing used.
-
-### Fixed
-
-- An empty `RUST_LOG` selects the default filter; it used to silence every
-  message, errors included. Stray spaces and commas are ignored.
-
-## [0.2.0] - 2026-12-07
+## [0.2.0] - 2026-12-28
 
 ### Added
 
@@ -146,6 +125,11 @@ All notable changes to this project are documented here. The format follows
 - The registration signer calls the `ircd-cert` library directly instead of
   resolving a tool from `PATH`.
 - The workspace is now 0.2.0; path-dependency versions are synchronized.
+- All dependencies are at their latest release, including `rusqlite` 0.44
+  (SQLite 3.55.0) and `rpassword` 8.
+- `RUST_LOG` accepts a comma-separated list of `level`, `target` and
+  `target=level`. Span and field filters (`target[span]=level`) are no longer
+  supported and select the default filter.
 
 - Channel names must be valid UTF-8 (403 otherwise). Names that differed only in
   undecodable bytes used to be the same channel.
@@ -160,6 +144,12 @@ All notable changes to this project are documented here. The format follows
   URL with a query, a fragment, a missing host or a bad port is refused; empty
   or relative `XDG_CONFIG_HOME`, `HOME` and `APPDATA` values are ignored; and
   `import` needs `--force` to replace an existing `client.toml`.
+
+### Removed
+
+- The `hex` dependency and the regular-expression packages behind the
+  `env-filter` feature of `tracing-subscriber`, plus dependency entries that
+  nothing used.
 
 ### Security
 
@@ -199,6 +189,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- An empty `RUST_LOG` selects the default filter; it used to silence every
+  message, errors included. Stray spaces and commas are ignored.
 - A failed `ircd-cert init-ca` removes the key it created, so it can be retried.
 - `lattice-client run` logs the warning about a missing `local_password`.
 - `lattice-client` refuses a renewed certificate that the TLS stack could not
