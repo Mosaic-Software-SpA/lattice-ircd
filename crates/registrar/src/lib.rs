@@ -9,7 +9,9 @@
 pub mod challenge;
 pub mod config;
 pub mod db;
+pub mod hex;
 pub mod issuer;
+pub mod logging;
 pub mod protocol;
 pub mod rate_limit;
 pub mod signer;

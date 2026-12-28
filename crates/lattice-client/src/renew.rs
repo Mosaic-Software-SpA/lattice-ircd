@@ -121,7 +121,7 @@ pub fn renew_now_with_agent(
 
     let message = renewal_message(&config.account, &challenge.nonce);
     let signature = material.sign(message.as_bytes())?;
-    let signature_hex = hex::encode(signature);
+    let signature_hex = ircd_tls::hex_encode(&signature);
     let renew_url = format!("{}/api/renew", config.registrar_base());
     let mut response = agent
         .post(&renew_url)

@@ -72,7 +72,7 @@ Out of scope:
 Every change runs `cargo deny check` in CI, which includes the RustSec advisory
 database. The most recent full review is
 [`docs/security/dependency-audit-2026-12-07.md`](docs/security/dependency-audit-2026-12-07.md):
-the 0.2.0 graph (registration, signer, client, WASM UI) had no known
+the 0.2.1 graph (registration, signer, client, WASM UI) had no known RustSec
 advisories, yanked or unmaintained crates, or disallowed licenses. Treat that
 report as a point-in-time review and repeat it whenever the lockfile changes.
 

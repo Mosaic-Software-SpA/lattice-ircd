@@ -17,6 +17,7 @@ use tracing::{error, info, warn};
 use crate::challenge;
 use crate::config::SignerConfig;
 use crate::db::{self, Account, Challenge, ReserveOutcome, SignerDb, unix_now};
+use crate::hex;
 use crate::issuer::{CertToolIssuer, CertificateIssuer};
 use crate::protocol::{
     self, ChallengeResponse, ErrorCode, IssuedCertificate, PublicKey, Purpose, RegisterRequest,

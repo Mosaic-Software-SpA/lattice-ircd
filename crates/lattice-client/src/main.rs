@@ -7,7 +7,11 @@ use clap::{Parser, Subcommand};
 use lattice_client::config::{config_directory, default_config_path};
 use lattice_client::import::{ImportRequest, import, instructions, status};
 use lattice_client::{ClientConfig, bridge, renew};
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
+
+const DEFAULT_FILTER: &str = "lattice_client=info,warn";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -71,12 +75,28 @@ fn print(text: &str) {
 }
 
 fn init_logging() {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("lattice_client=info,warn"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
+    let requested = std::env::var("RUST_LOG").unwrap_or_default();
+    let _ = tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .with(log_filter(&requested, DEFAULT_FILTER))
         .try_init();
+}
+
+/// Parse a comma-separated list of `level`, `target` or `target=level`.
+///
+/// An empty or unusable list selects `default`, so that a mistake cannot
+/// silence the log. Span filters (`target[span]`) are not supported.
+fn log_filter(requested: &str, default: &str) -> Targets {
+    let directives: Vec<&str> = requested
+        .split(',')
+        .map(str::trim)
+        .filter(|directive| !directive.is_empty())
+        .collect();
+    let usable = !directives.is_empty() && !requested.contains(['[', ']', '{', '}']);
+    usable
+        .then(|| directives.join(",").parse().ok())
+        .flatten()
+        .unwrap_or_else(|| default.parse().unwrap_or_default())
 }
 
 #[tokio::main]
@@ -155,6 +175,8 @@ mod tests {
 
     use clap::error::ErrorKind;
 
+    use tracing::Level;
+
     use super::*;
 
     #[test]
@@ -179,5 +201,53 @@ mod tests {
             assert_eq!(error.kind(), kind, "{arguments:?}");
         }
         Cli::try_parse_from(["lattice-client", "renew", "--force", "--config", "a"]).unwrap();
+    }
+
+    #[test]
+    fn an_empty_or_unusable_log_filter_selects_the_default() {
+        for bad in [
+            "",
+            "  ",
+            ",",
+            " , ,",
+            "lattice_client=loud",
+            "lattice_client=info;x",
+            "lattice_client=info=debug",
+            "lattice_client[span]=debug",
+            "lattice_client[{conn=1}]=debug",
+        ] {
+            let filter = log_filter(bad, DEFAULT_FILTER);
+            assert!(
+                filter.would_enable("lattice_client", &Level::INFO),
+                "{bad:?}"
+            );
+            assert!(
+                !filter.would_enable("lattice_client", &Level::DEBUG),
+                "{bad:?}"
+            );
+            assert!(!filter.would_enable("rustls", &Level::INFO), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn stray_commas_and_spaces_do_not_change_a_log_filter() {
+        for text in [
+            "lattice_client=debug,warn",
+            " lattice_client=debug , warn ,",
+            ",lattice_client=DEBUG,,WARN",
+        ] {
+            let filter = log_filter(text, DEFAULT_FILTER);
+            assert!(
+                filter.would_enable("lattice_client::web", &Level::DEBUG),
+                "{text:?}"
+            );
+            assert!(
+                !filter.would_enable("lattice_client", &Level::TRACE),
+                "{text:?}"
+            );
+            assert!(filter.would_enable("rustls", &Level::WARN), "{text:?}");
+            assert!(!filter.would_enable("rustls", &Level::INFO), "{text:?}");
+        }
+        assert!(!log_filter("off", DEFAULT_FILTER).would_enable("lattice_client", &Level::ERROR));
     }
 }

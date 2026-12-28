@@ -3,6 +3,7 @@
 use anyhow::{Result, bail};
 use sha2::{Digest, Sha256};
 
+use crate::hex;
 use crate::protocol::validate_pow_solution;
 
 /// Maximum supported difficulty in leading zero bits.

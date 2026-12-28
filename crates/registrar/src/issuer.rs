@@ -14,6 +14,7 @@ use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
 use crate::config::SignerConfig;
+use crate::hex;
 use crate::protocol::{IssuedCertificate, PublicKey};
 
 /// OID for id-ml-dsa-65.

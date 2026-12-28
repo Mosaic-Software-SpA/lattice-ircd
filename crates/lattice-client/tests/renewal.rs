@@ -227,7 +227,7 @@ async fn renew_with(impostor: bool) -> Renewal {
                     "lattice-renew-v1\nalice\n{}",
                     request["nonce"].as_str().unwrap()
                 );
-                let signature = hex::decode(request["signature"].as_str().unwrap()).unwrap();
+                let signature = hex_decode(request["signature"].as_str().unwrap());
                 let key = ml_dsa::VerifyingKey::<MlDsa65>::from_public_key_pem(
                     &credential_for_server.spki_pem,
                 )
@@ -330,4 +330,11 @@ async fn renew_with(impostor: bool) -> Renewal {
         installed: fs::read_to_string(config_dir.join("alice.pem")).unwrap(),
         original: credential.certificate_pem,
     }
+}
+
+fn hex_decode(text: &str) -> Vec<u8> {
+    text.as_bytes()
+        .chunks(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect()
 }
