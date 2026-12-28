@@ -770,6 +770,7 @@ mod tests {
 
     use super::*;
     use crate::config::WebConfig;
+    use crate::hex;
 
     struct MockSigner {
         response: Mutex<SignerResponse>,

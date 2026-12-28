@@ -202,11 +202,17 @@ pub fn certificate_fingerprint(certificate: &CertificateDer<'_>) -> [u8; 32] {
 /// Format a certificate fingerprint as lowercase hexadecimal without separators.
 #[must_use]
 pub fn certificate_fingerprint_hex(certificate: &CertificateDer<'_>) -> String {
+    hex_encode(&certificate_fingerprint(certificate))
+}
+
+/// Encode as lowercase hexadecimal without separators.
+#[must_use]
+pub fn hex_encode(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
 
-    let fingerprint = certificate_fingerprint(certificate);
-    let mut output = String::with_capacity(64);
-    for byte in fingerprint {
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        // Writing to a `String` cannot fail.
         let _ = write!(output, "{byte:02x}");
     }
     output
@@ -347,5 +353,11 @@ mod tests {
         nearly[31] ^= 1;
         assert!(!is_revoked(&[nearly], &fingerprint(b"a")));
         assert!(!is_revoked(&[], &[0; 32]));
+    }
+
+    #[test]
+    fn hexadecimal_output_always_has_two_lowercase_digits_per_byte() {
+        assert_eq!(hex_encode(&[]), "");
+        assert_eq!(hex_encode(&[0x00, 0x0a, 0xa0, 0xff]), "000aa0ff");
     }
 }

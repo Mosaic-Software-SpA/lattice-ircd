@@ -51,18 +51,9 @@ fn print(text: &str) {
     println!("{text}");
 }
 
-fn init_logging() {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("registrar=info,warn"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .try_init();
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
-    init_logging();
+    registrar::logging::init();
     let cli = Cli::parse();
     let config = SignerConfig::load(&cli.config)?;
     match cli.command {

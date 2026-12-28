@@ -4,6 +4,28 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-27
+
+### Changed
+
+- All dependencies are at their latest release, including `rusqlite` 0.44
+  (SQLite 3.55.0) and `rpassword` 8. See
+  `docs/security/dependency-audit-2026-12-27.md`.
+- `RUST_LOG` accepts a comma-separated list of `level`, `target` and
+  `target=level`. Span and field filters (`target[span]=level`) are no longer
+  supported and select the default filter.
+
+### Removed
+
+- The `hex` dependency and the regular-expression packages behind the
+  `env-filter` feature of `tracing-subscriber`, plus dependency entries that
+  nothing used.
+
+### Fixed
+
+- An empty `RUST_LOG` selects the default filter; it used to silence every
+  message, errors included. Stray spaces and commas are ignored.
+
 ## [0.2.0] - 2026-12-07
 
 ### Added

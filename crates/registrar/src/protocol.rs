@@ -10,6 +10,8 @@ use pkcs8::{DecodePublicKey, EncodePublicKey, LineEnding};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::hex;
+
 /// Domain separation for registration possession proofs.
 pub const REGISTER_DOMAIN: &str = "lattice-register-v1";
 /// Domain separation for renewal possession proofs.

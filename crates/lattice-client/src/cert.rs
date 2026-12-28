@@ -269,7 +269,7 @@ pub(crate) fn certificate_matches_at(
 #[must_use]
 pub fn fingerprint(der: &[u8]) -> String {
     let digest = Sha256::digest(der);
-    format!("sha256:{}", hex::encode(digest))
+    format!("sha256:{}", ircd_tls::hex_encode(&digest))
 }
 
 /// Compute the SHA-256 fingerprint of a PEM certificate.

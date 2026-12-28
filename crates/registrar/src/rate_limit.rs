@@ -12,6 +12,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 use crate::db::ensure_private_directory;
+use crate::hex;
 
 /// One fixed-window counter.
 #[derive(Debug, Clone)]

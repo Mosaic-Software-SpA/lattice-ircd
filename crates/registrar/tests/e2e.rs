@@ -92,7 +92,7 @@ fn register(signer: &Signer, account: &str) -> Registered {
     let (nonce, difficulty) = challenge_for(signer, account, Purpose::Register);
     let solution = challenge::solve(account, &nonce, difficulty).unwrap();
     let message = registration_message(account, &nonce, &parsed.spki_sha256);
-    let signature = hex::encode(sign_with_key(&key, message.as_bytes()).unwrap());
+    let signature = registrar::hex::encode(sign_with_key(&key, message.as_bytes()).unwrap());
     let request = RegisterRequest {
         account: account.to_owned(),
         spki_pem: spki,
@@ -164,7 +164,8 @@ fn a_browser_key_can_register_and_renew_a_real_ml_dsa_certificate() {
     // Renewal uses the same key and produces a different certificate.
     let (nonce, _) = challenge_for(&signer, &registered.account, Purpose::Renew);
     let message = renewal_message(&registered.account, &nonce);
-    let signature = hex::encode(sign_with_key(&registered.key, message.as_bytes()).unwrap());
+    let signature =
+        registrar::hex::encode(sign_with_key(&registered.key, message.as_bytes()).unwrap());
     let renewal = RenewRequest {
         account: registered.account.clone(),
         nonce,
@@ -277,7 +278,7 @@ fn a_registration_challenge_is_bound_to_one_account_and_one_use() {
     let (nonce, difficulty) = challenge_for(&signer, "carol", Purpose::Register);
     let solution = challenge::solve("carol", &nonce, difficulty).unwrap();
     let message = registration_message("carol", &nonce, &parsed.spki_sha256);
-    let signature = hex::encode(sign_with_key(&key, message.as_bytes()).unwrap());
+    let signature = registrar::hex::encode(sign_with_key(&key, message.as_bytes()).unwrap());
     let request = RegisterRequest {
         account: "carol".to_owned(),
         spki_pem: spki,
@@ -301,7 +302,7 @@ fn a_registration_challenge_is_bound_to_one_account_and_one_use() {
     let (nonce, difficulty) = challenge_for(&signer, "dave", Purpose::Register);
     let solution = challenge::solve("dave", &nonce, difficulty).unwrap();
     let message = registration_message("dave", &nonce, &parsed.spki_sha256);
-    let signature = hex::encode(sign_with_key(&key, message.as_bytes()).unwrap());
+    let signature = registrar::hex::encode(sign_with_key(&key, message.as_bytes()).unwrap());
     let wrong = RegisterRequest {
         account: "mallory".to_owned(),
         spki_pem: key
@@ -409,7 +410,7 @@ async fn the_web_api_registers_and_renews_through_the_unix_socket() {
     let difficulty = challenge["difficulty"].as_u64().unwrap() as u8;
     let solution = challenge::solve("grace", &nonce, difficulty).unwrap();
     let message = registration_message("grace", &nonce, &parsed.spki_sha256);
-    let signature = hex::encode(sign_with_key(&key, message.as_bytes()).unwrap());
+    let signature = registrar::hex::encode(sign_with_key(&key, message.as_bytes()).unwrap());
     let (status, issued) = post(
         &app,
         "/register/api/register",
@@ -437,7 +438,7 @@ async fn the_web_api_registers_and_renews_through_the_unix_socket() {
     assert_eq!(status, StatusCode::OK, "{challenge}");
     let nonce = challenge["nonce"].as_str().unwrap().to_owned();
     let message = renewal_message("grace", &nonce);
-    let signature = hex::encode(sign_with_key(&key, message.as_bytes()).unwrap());
+    let signature = registrar::hex::encode(sign_with_key(&key, message.as_bytes()).unwrap());
     let (status, renewed) = post(
         &app,
         "/register/api/renew",
